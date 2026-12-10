@@ -55,12 +55,15 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Create temporary debug keystore
+      - name: Prepare debug keystore
         shell: bash
         run: |
           set -euo pipefail
           if [ -f "./debug.keystore" ]; then
             echo "Existing ./debug.keystore found; skipping generation."
+          elif [ -f "./debug.keystore.base64" ]; then
+            base64 -d ./debug.keystore.base64 > ./debug.keystore
+            echo "Decoded ./debug.keystore from ./debug.keystore.base64."
           else
             if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/keytool" ]; then
               echo "::error::keytool not found in JAVA_HOME (${JAVA_HOME:-<unset>})."
@@ -77,10 +80,10 @@ jobs:
               -validity 10000 >/dev/null 2>&1
           fi
           if [ ! -f "./debug.keystore" ] || [ ! -s "./debug.keystore" ]; then
-            echo "::error::Temporary ./debug.keystore was not created."
+            echo "::error::./debug.keystore was not created."
             exit 1
           fi
-          echo "Temporary debug keystore verified."
+          echo "Debug keystore verified."
 
       - name: Build debug APK
         run: gradle :app:assembleDebug --stacktrace --no-daemon
