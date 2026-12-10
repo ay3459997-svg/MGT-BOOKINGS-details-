@@ -1,0 +1,6 @@
+{
+  "name": "MG TRAVELS",
+  "description": "AI-powered car booking, fleet, driver, payment, Excel/PDF reporting, OpenStreetMap routing, Appwrite sync, and Google Drive backup management app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

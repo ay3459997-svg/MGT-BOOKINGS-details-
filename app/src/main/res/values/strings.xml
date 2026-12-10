@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">MG TRAVELS</string>
+    <string name="brand_tagline">Car Booking Management System</string>
+    <string name="brand_tagline_hi">कार बुकिंग प्रबंधन प्रणाली</string>
+    <string name="akku_name">AKKU</string>
+    <string name="currency_symbol">₹</string>
+    <string name="osm_attribution">© OpenStreetMap contributors</string>
+</resources>
