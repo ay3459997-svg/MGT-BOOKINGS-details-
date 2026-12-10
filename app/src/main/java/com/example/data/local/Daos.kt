@@ -83,6 +83,9 @@ interface BookingDao {
     @Query("SELECT * FROM bookings WHERE accountId = :accountId AND isDeleted = 0")
     suspend fun getAllOnce(accountId: String): List<BookingEntity>
 
+    @Query("SELECT * FROM bookings WHERE accountId = :accountId")
+    suspend fun getAllIncludingDeletedOnce(accountId: String): List<BookingEntity>
+
     @Query("SELECT * FROM bookings WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): BookingEntity?
 
@@ -211,22 +214,19 @@ interface WhatsAppSettingsSyncDao {
 }
 
 @Dao
-interface DriveBackupQueueDao {
-    @Query("SELECT * FROM drive_backup_queue WHERE accountId = :accountId ORDER BY updatedAt DESC")
-    fun observeAll(accountId: String): Flow<List<DriveBackupQueueEntity>>
+interface BackupQueueDao {
+    @Query("SELECT * FROM cloud_backup_queue WHERE accountId = :accountId ORDER BY updatedAt DESC")
+    fun observeAll(accountId: String): Flow<List<BackupQueueEntity>>
 
-    @Query("SELECT * FROM drive_backup_queue WHERE accountId = :accountId AND status != 'UPLOADED' ORDER BY updatedAt ASC")
-    suspend fun getPendingOnce(accountId: String): List<DriveBackupQueueEntity>
+    @Query("SELECT * FROM cloud_backup_queue WHERE accountId = :accountId AND status != 'UPLOADED' ORDER BY updatedAt ASC")
+    suspend fun getPendingOnce(accountId: String): List<BackupQueueEntity>
 
-    @Query("SELECT * FROM drive_backup_queue WHERE id = :id LIMIT 1")
-    suspend fun getById(id: String): DriveBackupQueueEntity?
+    @Query("SELECT * FROM cloud_backup_queue WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): BackupQueueEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(item: DriveBackupQueueEntity)
+    suspend fun upsert(item: BackupQueueEntity)
 
-    @Query("UPDATE drive_backup_queue SET status = 'NEEDS_RECONNECT', lastError = :error, updatedAt = :now WHERE accountId = :accountId AND status != 'UPLOADED'")
-    suspend fun markAllPendingAsNeedsReconnect(accountId: String, error: String, now: Long = System.currentTimeMillis())
-
-    @Query("UPDATE drive_backup_queue SET status = 'QUEUED', lastError = '', updatedAt = :now WHERE accountId = :accountId AND status IN ('FAILED_RETRY', 'NEEDS_RECONNECT')")
+    @Query("UPDATE cloud_backup_queue SET status = 'PENDING', lastError = '', updatedAt = :now WHERE accountId = :accountId AND status = 'FAILED_RETRY'")
     suspend fun resetRetryableErrors(accountId: String, now: Long = System.currentTimeMillis())
 }

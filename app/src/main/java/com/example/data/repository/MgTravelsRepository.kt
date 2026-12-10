@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import com.example.core.AppPreferencesState
 import com.example.core.DateTimeUtils
@@ -10,17 +11,16 @@ import com.example.core.KeystoreCryptoManager
 import com.example.core.SecurePreferences
 import com.example.data.local.*
 import com.example.data.remote.*
-import com.example.domain.GeneratedExcelReport
-import com.example.domain.PdfReceiptGenerator
-import com.example.domain.XlsxReportGenerator
+import com.example.domain.*
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import org.json.JSONObject
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -33,19 +33,15 @@ data class SyncConflict(
     val remoteSummary: String,
     val localVersion: Int,
     val remoteVersion: Int,
-    val remoteJson: JSONObject
+    val remoteJsonString: String
 )
 
-data class BackupPreview(
-    val driveFileId: String,
+data class XlsxRestorePreview(
+    val sourceLabel: String, // Appwrite Cloud Storage / Local Phone Storage / Imported File
     val fileName: String,
-    val exportedAt: Long,
-    val sha256Verified: Boolean,
-    val driverCount: Int,
-    val vehicleCount: Int,
-    val bookingCount: Int,
-    val paymentCount: Int,
-    val bundle: FullBackupBundle
+    val remoteFileId: String = "",
+    val bookings: List<BookingEntity>,
+    val totalRevenue: Double
 )
 
 class MgTravelsRepository(
@@ -53,15 +49,24 @@ class MgTravelsRepository(
     private val db: MgTravelsDatabase,
     val prefs: SecurePreferences,
     val appwrite: AppwriteClient,
-    val drive: GoogleDriveService,
     val osm: OsmMapsService
 ) {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
-    private val backupAdapter = moshi.adapter(FullBackupBundle::class.java)
     private val driverAdapter = moshi.adapter(DriverEntity::class.java)
     private val vehicleAdapter = moshi.adapter(VehicleEntity::class.java)
     private val bookingAdapter = moshi.adapter(BookingEntity::class.java)
     private val paymentAdapter = moshi.adapter(BookingPaymentEntity::class.java)
+
+    val localBackupStorage = AndroidLocalBackupStorage(context)
+
+    private val dualBackupCoordinator by lazy {
+        DualBackupCoordinator(
+            stagingReportsDir = File(context.filesDir, "reports"),
+            localBackupStorage = localBackupStorage,
+            appwrite = appwrite,
+            store = RoomDualBackupStore(db, prefs)
+        )
+    }
 
     private val _syncState = MutableStateFlow("Idle")
     val syncState: StateFlow<String> = _syncState.asStateFlow()
@@ -69,8 +74,8 @@ class MgTravelsRepository(
     private val _conflicts = MutableStateFlow<List<SyncConflict>>(emptyList())
     val conflicts: StateFlow<List<SyncConflict>> = _conflicts.asStateFlow()
 
-    private val _driveProgress = MutableStateFlow<Float?>(null)
-    val driveProgress: StateFlow<Float?> = _driveProgress.asStateFlow()
+    private val _backupBusy = MutableStateFlow(false)
+    val backupBusy: StateFlow<Boolean> = _backupBusy.asStateFlow()
 
     val prefsFlow: Flow<AppPreferencesState> = prefs.stateFlow
 
@@ -82,6 +87,7 @@ class MgTravelsRepository(
     fun observeNotifications(accountId: String) = db.notificationDao().observeAll(accountId)
     fun observeBackups(accountId: String) = db.backupReportHistoryDao().observeBackups(accountId)
     fun observeReports(accountId: String) = db.backupReportHistoryDao().observeReports(accountId)
+    fun observeCloudBackupQueue(accountId: String) = db.backupQueueDao().observeAll(accountId)
     fun observeWhatsAppHistory(accountId: String) = db.whatsAppSettingsSyncDao().observeWhatsAppHistory(accountId)
     fun observeSettings(accountId: String) = db.whatsAppSettingsSyncDao().observeSettings(accountId)
     fun observeSyncHistory(accountId: String) = db.whatsAppSettingsSyncDao().observeSyncHistory(accountId)
@@ -158,7 +164,7 @@ class MgTravelsRepository(
             deviceName = deviceName,
             authMode = "OFFLINE_VAULT"
         )
-        return Result.success("Account created in local encrypted vault. Configure Appwrite Project ID in Settings to enable multi-device cloud sync.")
+        return Result.success("Account created locally. Configure Appwrite Project ID in Settings to sync across Android devices.")
     }
 
     suspend fun login(identifier: String, password: String): Result<String> {
@@ -196,7 +202,6 @@ class MgTravelsRepository(
             }
         }
 
-        // Check encrypted local vault if offline or Appwrite not configured
         val localAcc = db.accountDao().findByIdentifier(identifier.trim())
             ?: return Result.failure(
                 IllegalStateException(
@@ -396,7 +401,6 @@ class MgTravelsRepository(
         )
         db.bookingDao().upsert(toSave)
 
-        // If new booking and advance payment > 0, record initial payment ledger entry
         if (existing == null && toSave.advancePayment > 0) {
             val p = BookingPaymentEntity(
                 id = "PAY-${UUID.randomUUID().toString().take(10)}",
@@ -414,7 +418,6 @@ class MgTravelsRepository(
             queueOp(toSave.accountId, "booking_payments", p.id, "UPSERT", paymentAdapter.toJson(p), p.version)
         }
 
-        // Status history timeline
         if (existing == null || existing.bookingStatus != toSave.bookingStatus) {
             val hist = BookingStatusHistoryEntity(
                 id = "ST-${UUID.randomUUID().toString().take(10)}",
@@ -431,11 +434,15 @@ class MgTravelsRepository(
 
         queueOp(toSave.accountId, "bookings", toSave.id, "UPSERT", bookingAdapter.toJson(toSave), toSave.version)
 
-        // Auto-regenerate reports for journey date (and old journey date if moved)
-        if (existing != null && existing.journeyDate != toSave.journeyDate) {
-            regenerateReportsForDate(toSave.accountId, existing.journeyDate, autoUpload = true)
+        val affectedDates = buildList {
+            if (existing != null && existing.journeyDate != toSave.journeyDate) add(existing.journeyDate)
+            add(toSave.journeyDate)
+        }.distinct()
+
+        affectedDates.forEach { d ->
+            regenerateReportsForDate(toSave.accountId, d)
         }
-        regenerateReportsForDate(toSave.accountId, toSave.journeyDate, autoUpload = true)
+        triggerDualBackupForDates(toSave.accountId, affectedDates, forceSave = false)
         tryBackgroundSync()
         return toSave
     }
@@ -455,7 +462,8 @@ class MgTravelsRepository(
         )
         db.bookingDao().upsert(deleted)
         queueOp(deleted.accountId, "bookings", deleted.id, "UPSERT", bookingAdapter.toJson(deleted), deleted.version)
-        regenerateReportsForDate(deleted.accountId, deleted.journeyDate, autoUpload = true)
+        regenerateReportsForDate(deleted.accountId, deleted.journeyDate)
+        triggerDualBackupForDates(deleted.accountId, listOf(deleted.journeyDate), forceSave = false)
         tryBackgroundSync()
     }
 
@@ -484,7 +492,10 @@ class MgTravelsRepository(
         queueOp(accountId, "booking_payments", payment.id, "UPSERT", paymentAdapter.toJson(payment), payment.version)
 
         val newPaid = booking.advancePayment + amount
-        return saveBooking(booking.copy(advancePayment = newPaid), statusNote = "Payment received: ${DateTimeUtils.formatInr(amount)} ($method)")
+        return saveBooking(
+            booking.copy(advancePayment = newPaid),
+            statusNote = "Payment received: ${DateTimeUtils.formatInr(amount)} ($method)"
+        )
     }
 
     suspend fun saveDriver(driver: DriverEntity) {
@@ -567,8 +578,12 @@ class MgTravelsRepository(
 
     private suspend fun tryBackgroundSync() {
         val state = prefs.stateFlow.first()
-        if (state.isLoggedIn && state.authMode == "APPWRITE" && state.appwriteProjectId.isNotBlank() && isNetworkAvailable()) {
-            syncAll()
+        if (state.isLoggedIn && state.authMode == "APPWRITE" && state.appwriteProjectId.isNotBlank()) {
+            if (isNetworkAvailable()) {
+                syncAll()
+            } else {
+                AppwriteBackupWorker.enqueue(context)
+            }
         }
     }
 
@@ -581,7 +596,7 @@ class MgTravelsRepository(
         }
         if (state.appwriteProjectId.isBlank()) {
             _syncState.value = "Local SQLite Cache (Appwrite Project ID not set)"
-            return Result.success("Operating locally in SQLite. Add Appwrite Project ID in Settings to sync across devices.")
+            return Result.success("Operating locally in SQLite. Configure Appwrite Project ID in Settings to sync across devices.")
         }
         if (!isNetworkAvailable()) {
             _syncState.value = "Offline — Changes queued"
@@ -591,9 +606,10 @@ class MgTravelsRepository(
                     accountId = state.accountId,
                     direction = "TWO_WAY",
                     status = "OFFLINE",
-                    message = "Device offline; changes saved in SQLite queue."
+                    message = "Device offline; changes saved in SQLite queue and will sync when internet returns."
                 )
             )
+            AppwriteBackupWorker.enqueue(context)
             return Result.failure(IllegalStateException("Internet unavailable. Changes queued locally."))
         }
 
@@ -612,7 +628,6 @@ class MgTravelsRepository(
             // 1. Push pending local operations
             val pending = db.whatsAppSettingsSyncDao().getPendingOpsOnce(state.accountId)
             for (op in pending) {
-                val json = JSONObject(op.payloadJson)
                 val res = appwrite.upsertDocument(
                     endpoint = state.appwriteEndpoint,
                     projectId = state.appwriteProjectId,
@@ -620,7 +635,7 @@ class MgTravelsRepository(
                     collectionId = op.collectionName,
                     documentId = op.recordId,
                     accountId = state.accountId,
-                    data = json,
+                    dataJson = op.payloadJson,
                     sessionSecret = token
                 )
                 if (res.isSuccess) {
@@ -633,10 +648,10 @@ class MgTravelsRepository(
             val pendingIds = db.whatsAppSettingsSyncDao().getPendingOpsOnce(state.accountId)
                 .map { "${it.collectionName}_${it.recordId}" }.toSet()
 
-            // Bookings pull
             appwrite.listDocuments(state.appwriteEndpoint, state.appwriteProjectId, state.appwriteDatabaseId, "bookings", token)
                 .getOrNull()?.forEach { doc ->
-                    val remote = bookingAdapter.fromJson(doc.data.toString())
+                    val remoteJson = doc.toJsonString()
+                    val remote = bookingAdapter.fromJson(remoteJson)
                     if (remote != null && remote.accountId == state.accountId) {
                         val local = db.bookingDao().getById(remote.id)
                         if (local == null) {
@@ -653,7 +668,7 @@ class MgTravelsRepository(
                                     remoteSummary = "v${remote.version} • ${remote.bookingStatus} • ${DateTimeUtils.formatInr(remote.totalAmount)}",
                                     localVersion = local.version,
                                     remoteVersion = remote.version,
-                                    remoteJson = doc.data
+                                    remoteJsonString = remoteJson
                                 )
                             )
                         } else if (remote.version > local.version || remote.updatedAt > local.updatedAt) {
@@ -663,10 +678,9 @@ class MgTravelsRepository(
                     }
                 }
 
-            // Drivers pull
             appwrite.listDocuments(state.appwriteEndpoint, state.appwriteProjectId, state.appwriteDatabaseId, "drivers", token)
                 .getOrNull()?.forEach { doc ->
-                    val remote = driverAdapter.fromJson(doc.data.toString())
+                    val remote = driverAdapter.fromJson(doc.toJsonString())
                     if (remote != null && remote.accountId == state.accountId) {
                         val local = db.driverDao().getById(remote.id)
                         if (local == null || remote.version > local.version) {
@@ -676,10 +690,9 @@ class MgTravelsRepository(
                     }
                 }
 
-            // Vehicles pull
             appwrite.listDocuments(state.appwriteEndpoint, state.appwriteProjectId, state.appwriteDatabaseId, "vehicles", token)
                 .getOrNull()?.forEach { doc ->
-                    val remote = vehicleAdapter.fromJson(doc.data.toString())
+                    val remote = vehicleAdapter.fromJson(doc.toJsonString())
                     if (remote != null && remote.accountId == state.accountId) {
                         val local = db.vehicleDao().getById(remote.id)
                         if (local == null || remote.version > local.version) {
@@ -689,10 +702,9 @@ class MgTravelsRepository(
                     }
                 }
 
-            // Payments pull
             appwrite.listDocuments(state.appwriteEndpoint, state.appwriteProjectId, state.appwriteDatabaseId, "booking_payments", token)
                 .getOrNull()?.forEach { doc ->
-                    val remote = paymentAdapter.fromJson(doc.data.toString())
+                    val remote = paymentAdapter.fromJson(doc.toJsonString())
                     if (remote != null && remote.accountId == state.accountId) {
                         db.paymentDao().upsert(remote.copy(syncStatus = "SYNCED"))
                         downloaded++
@@ -737,13 +749,12 @@ class MgTravelsRepository(
         val state = prefs.stateFlow.first()
         if (keepServerVersion) {
             if (conflict.collection == "bookings") {
-                bookingAdapter.fromJson(conflict.remoteJson.toString())?.let { remote ->
+                bookingAdapter.fromJson(conflict.remoteJsonString)?.let { remote ->
                     db.bookingDao().upsert(remote.copy(syncStatus = "SYNCED"))
                 }
             }
             db.whatsAppSettingsSyncDao().deletePendingOp("${conflict.collection}_${conflict.recordId}")
         } else {
-            // Bump local version above remote and re-upload
             if (conflict.collection == "bookings") {
                 db.bookingDao().getById(conflict.recordId)?.let { local ->
                     val bumped = local.copy(version = conflict.remoteVersion + 1, updatedAt = System.currentTimeMillis())
@@ -761,7 +772,10 @@ class MgTravelsRepository(
         accountId: String,
         periodType: String,
         periodKey: String,
-        autoUpload: Boolean
+        customStartDate: String = "",
+        customEndDate: String = "",
+        saveToPhoneDocuments: Boolean = true,
+        uploadToAppwrite: Boolean = true
     ): GeneratedExcelReport {
         val all = db.bookingDao().getAllOnce(accountId)
         val filtered = when (periodType) {
@@ -774,33 +788,68 @@ class MgTravelsRepository(
                 }
             }
             "MONTHLY" -> all.filter { DateTimeUtils.monthYearKey(it.journeyDate) == periodKey }
-            else -> all.filter { DateTimeUtils.yearKey(it.journeyDate) == periodKey }
+            "YEARLY" -> all.filter { DateTimeUtils.yearKey(it.journeyDate) == periodKey }
+            "CUSTOM_RANGE" -> {
+                val s = DateTimeUtils.parseDateOrNull(customStartDate)
+                val e = DateTimeUtils.parseDateOrNull(customEndDate)
+                all.filter {
+                    val d = DateTimeUtils.parseDateOrNull(it.journeyDate)
+                    d != null && s != null && e != null && !d.before(s) && !d.after(e)
+                }
+            }
+            "INCOME" -> all.filter { it.bookingStatus != "Cancelled" && (it.advancePayment > 0 || it.bookingStatus == "Completed") }
+            "PENDING_PAYMENT" -> all.filter { it.bookingStatus != "Cancelled" && it.remainingAmount > 0.01 }
+            "ANALYTICS" -> all
+            else -> all.filter { it.journeyDate == periodKey }
         }
 
-        val generated = XlsxReportGenerator.generateReport(context, periodType, periodKey, filtered)
-        val existing = db.backupReportHistoryDao().findReport(accountId, periodType, periodKey)
+        val effectiveKey = if (periodType == "CUSTOM_RANGE" && customStartDate.isNotBlank() && customEndDate.isNotBlank()) {
+            "${customStartDate}_to_${customEndDate}"
+        } else {
+            periodKey
+        }
+        val generated = XlsxReportGenerator.generateReport(context, periodType, effectiveKey, filtered)
+        val existing = db.backupReportHistoryDao().findReport(accountId, periodType, effectiveKey)
         var uploadStatus = "LOCAL_ONLY"
-        var driveId = existing?.driveFileId.orEmpty()
+        var remoteFileId = existing?.remoteFileId.orEmpty()
+        var storageLocation = "LOCAL_PHONE"
 
         val state = prefs.stateFlow.first()
-        val driveToken = prefs.getDecryptedDriveToken()
-        if (autoUpload && state.driveAutoUploadReports && driveToken.isNotBlank() && isNetworkAvailable()) {
-            val folder = when (periodType) {
-                "DAILY" -> DriveFolderStructure.DAILY_REPORTS
-                "WEEKLY" -> DriveFolderStructure.WEEKLY_REPORTS
-                "MONTHLY" -> DriveFolderStructure.MONTHLY_REPORTS
-                else -> DriveFolderStructure.YEARLY_REPORTS
+        val bytes = generated.file.readBytes()
+
+        if (saveToPhoneDocuments) {
+            val dateRef = customStartDate.ifBlank {
+                if (periodKey.length == 10) periodKey else DateTimeUtils.todayDateString()
             }
-            val uploadRes = drive.uploadLocalFile(
-                accessToken = driveToken,
-                folderName = folder,
-                file = generated.file,
-                mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                overwriteExistingByName = true
+            localBackupStorage.saveXlsxBackup(
+                dateKey = dateRef,
+                preferredFileName = generated.fileName,
+                bytes = bytes,
+                safTreeUri = state.safBackupTreeUri
+            )
+        }
+
+        val token = prefs.getDecryptedSessionToken()
+        if (uploadToAppwrite && state.appwriteProjectId.isNotBlank() && token.isNotBlank() && isNetworkAvailable()) {
+            val (year, month) = DateTimeUtils.yearAndMonthFolderParts(
+                if (periodKey.length == 10) periodKey else DateTimeUtils.todayDateString()
+            )
+            val stamp = DateTimeUtils.currentTime12String().replace(":", "").replace(" ", "")
+            val remotePath = "${AppwriteClient.APPWRITE_EXCEL_ROOT}/$year/$month/Reports/${generated.fileName.removeSuffix(".xlsx")}_$stamp.xlsx"
+            val uploadRes = appwrite.uploadStorageFile(
+                endpoint = state.appwriteEndpoint,
+                projectId = state.appwriteProjectId,
+                bucketId = state.appwriteBucketId,
+                fileName = remotePath,
+                bytes = bytes,
+                accountId = accountId,
+                sessionSecret = token,
+                mimeType = AppwriteClient.XLSX_MIME
             )
             if (uploadRes.isSuccess) {
                 uploadStatus = "UPLOADED"
-                driveId = uploadRes.getOrNull()?.id.orEmpty()
+                remoteFileId = uploadRes.getOrNull()?.id.orEmpty()
+                storageLocation = "APPWRITE_AND_LOCAL"
             } else {
                 uploadStatus = "PENDING_RETRY"
             }
@@ -808,13 +857,14 @@ class MgTravelsRepository(
 
         db.backupReportHistoryDao().upsertReport(
             ReportHistoryEntity(
-                id = existing?.id ?: "REP-${periodType}_$periodKey",
+                id = existing?.id ?: "REP-${periodType}_$effectiveKey",
                 accountId = accountId,
                 fileName = generated.fileName,
                 periodType = periodType,
-                periodKey = periodKey,
+                periodKey = effectiveKey,
                 localFilePath = generated.file.absolutePath,
-                driveFileId = driveId,
+                remoteFileId = remoteFileId,
+                storageLocation = storageLocation,
                 bookingCount = generated.bookingCount,
                 totalRevenue = generated.totalRevenue,
                 totalReceived = generated.totalReceived,
@@ -827,191 +877,235 @@ class MgTravelsRepository(
         return generated
     }
 
-    private suspend fun regenerateReportsForDate(accountId: String, journeyDate: String, autoUpload: Boolean) {
-        generateReportForPeriod(accountId, "DAILY", journeyDate, autoUpload)
-        generateReportForPeriod(accountId, "MONTHLY", DateTimeUtils.monthYearKey(journeyDate), autoUpload)
-        generateReportForPeriod(accountId, "YEARLY", DateTimeUtils.yearKey(journeyDate), autoUpload)
+    private suspend fun regenerateReportsForDate(accountId: String, journeyDate: String) {
+        generateReportForPeriod(accountId, "DAILY", journeyDate, saveToPhoneDocuments = false, uploadToAppwrite = false)
+        generateReportForPeriod(accountId, "MONTHLY", DateTimeUtils.monthYearKey(journeyDate), saveToPhoneDocuments = false, uploadToAppwrite = false)
+        generateReportForPeriod(accountId, "YEARLY", DateTimeUtils.yearKey(journeyDate), saveToPhoneDocuments = false, uploadToAppwrite = false)
     }
 
-    suspend fun generateAndUploadReceipt(booking: BookingEntity, uploadToDrive: Boolean): Pair<File, String?> {
+    suspend fun generateAndUploadReceipt(booking: BookingEntity, uploadToAppwrite: Boolean): Pair<File, String?> {
         val pdfFile = PdfReceiptGenerator.generateReceiptPdf(context, booking)
-        var driveFileId: String? = null
-        val driveToken = prefs.getDecryptedDriveToken()
-        if (uploadToDrive && driveToken.isNotBlank() && isNetworkAvailable()) {
-            val res = drive.uploadLocalFile(
-                accessToken = driveToken,
-                folderName = DriveFolderStructure.BOOKING_RECEIPTS,
-                file = pdfFile,
-                mimeType = "application/pdf",
-                overwriteExistingByName = true
-            )
-            driveFileId = res.getOrNull()?.id
-        }
-        return pdfFile to driveFileId
-    }
-
-    // ==================== GOOGLE DRIVE ENCRYPTED BACKUP & RESTORE ====================
-
-    suspend fun performDriveFullBackup(): Result<BackupHistoryEntity> {
+        var remoteFileId: String? = null
         val state = prefs.stateFlow.first()
-        val token = prefs.getDecryptedDriveToken()
-        if (token.isBlank()) {
-            return Result.failure(IllegalStateException("Google Drive is not connected. Authorize Google Drive first."))
-        }
-        if (!isNetworkAvailable()) {
-            return Result.failure(IllegalStateException("Internet unavailable. Backup will retry automatically when online."))
-        }
-
-        val bundle = FullBackupBundle(
-            accountId = state.accountId,
-            accountEmail = state.email,
-            exportedAt = System.currentTimeMillis(),
-            drivers = db.driverDao().getAllOnce(state.accountId),
-            vehicles = db.vehicleDao().getAllOnce(state.accountId),
-            bookings = db.bookingDao().getAllOnce(state.accountId),
-            payments = db.paymentDao().getAllOnce(state.accountId),
-            statusHistory = db.statusHistoryDao().getAllOnce(state.accountId),
-            settings = db.whatsAppSettingsSyncDao().getSettingsOnce(state.accountId)
-        )
-
-        val plainJson = backupAdapter.toJson(bundle)
-        val sha256 = KeystoreCryptoManager.sha256Hex(plainJson)
-        val encrypted = KeystoreCryptoManager.encryptBackupPayload(state.accountId, plainJson)
-
-        val envelope = JSONObject().apply {
-            put("format", "MG_TRAVELS_ENC_V1")
-            put("accountId", state.accountId)
-            put("sha256", sha256)
-            put("exportedAt", bundle.exportedAt)
-            put("recordCount", bundle.bookings.size + bundle.drivers.size + bundle.vehicles.size + bundle.payments.size)
-            put("payload", encrypted)
-        }.toString()
-
-        val stamp = "${DateTimeUtils.todayDateString()}_${System.currentTimeMillis() / 1000}"
-        val fileName = "MG_TRAVELS_BACKUP_$stamp.mgbackup"
-        val bytes = envelope.toByteArray(Charsets.UTF_8)
-
-        _driveProgress.value = 0.05f
-        val uploadRes = drive.uploadFile(
-            accessToken = token,
-            folderName = DriveFolderStructure.COMPLETE_BACKUPS,
-            fileName = fileName,
-            mimeType = "application/json",
-            bytes = bytes,
-            overwriteExistingByName = false, // Versioned: preserve previous backup versions!
-            description = "SHA256:$sha256 | Bookings:${bundle.bookings.size}",
-            onProgress = { _driveProgress.value = it }
-        )
-        _driveProgress.value = null
-
-        return uploadRes.map { item ->
-            val now = System.currentTimeMillis()
-            prefs.updateLastBackupTime(now)
-            val entry = BackupHistoryEntity(
-                id = "BKP-${UUID.randomUUID().toString().take(8)}",
-                accountId = state.accountId,
-                fileName = item.name,
-                driveFileId = item.id,
-                backupType = "COMPLETE",
-                sha256Checksum = sha256,
-                sizeBytes = bytes.size.toLong(),
-                recordCount = bundle.bookings.size + bundle.drivers.size + bundle.vehicles.size + bundle.payments.size,
-                status = "UPLOADED",
-                createdAt = now
+        val token = prefs.getDecryptedSessionToken()
+        if (uploadToAppwrite && state.appwriteProjectId.isNotBlank() && token.isNotBlank() && isNetworkAvailable()) {
+            val res = appwrite.uploadStorageFile(
+                endpoint = state.appwriteEndpoint,
+                projectId = state.appwriteProjectId,
+                bucketId = state.appwriteBucketId,
+                fileName = "MG-TRAVELS-RECEIPTS/${pdfFile.name}",
+                bytes = pdfFile.readBytes(),
+                accountId = booking.accountId,
+                sessionSecret = token,
+                mimeType = AppwriteClient.PDF_MIME
             )
-            db.backupReportHistoryDao().upsertBackup(entry)
-            entry
-        }.onFailure { err ->
-            db.backupReportHistoryDao().upsertBackup(
-                BackupHistoryEntity(
-                    id = "BKP-${UUID.randomUUID().toString().take(8)}",
-                    accountId = state.accountId,
-                    fileName = fileName,
-                    backupType = "COMPLETE",
-                    sha256Checksum = sha256,
-                    sizeBytes = bytes.size.toLong(),
-                    recordCount = bundle.bookings.size,
-                    status = "PENDING_RETRY",
-                    errorMessage = err.message ?: "Upload failed"
-                )
+            remoteFileId = res.getOrNull()?.id
+        }
+        return pdfFile to remoteFileId
+    }
+
+    // ==================== DUAL BACKUP (LOCAL PHONE + APPWRITE STORAGE) ====================
+
+    suspend fun triggerDualBackupForDates(
+        accountId: String,
+        dateKeys: List<String>,
+        forceSave: Boolean = false
+    ): DualBackupResult = withContext(Dispatchers.IO) {
+        _backupBusy.value = true
+        try {
+            val state = prefs.stateFlow.first()
+            val allBookings = db.bookingDao().getAllOnce(accountId)
+            val token = prefs.getDecryptedSessionToken()
+            val result = dualBackupCoordinator.runDualBackupForDates(
+                accountId = accountId,
+                dateKeys = dateKeys,
+                allAccountBookings = allBookings,
+                autoLocalEnabled = state.autoLocalBackup,
+                autoCloudEnabled = state.autoCloudBackup,
+                appwriteEndpoint = state.appwriteEndpoint,
+                appwriteProjectId = state.appwriteProjectId,
+                appwriteBucketId = state.appwriteBucketId,
+                sessionSecret = token,
+                isOnline = isNetworkAvailable(),
+                safTreeUri = state.safBackupTreeUri,
+                forceSave = forceSave
             )
+            if (result.needsRetry) {
+                AppwriteBackupWorker.enqueue(context)
+            }
+            result
+        } finally {
+            _backupBusy.value = false
         }
     }
 
-    suspend fun listDriveBackups(): Result<List<DriveFileItem>> {
-        val token = prefs.getDecryptedDriveToken()
-        if (token.isBlank()) return Result.failure(IllegalStateException("Google Drive is not connected."))
-        return drive.listFilesInFolder(token, DriveFolderStructure.COMPLETE_BACKUPS)
+    suspend fun backupAllDatesNow(accountId: String): DualBackupResult = withContext(Dispatchers.IO) {
+        val allBookings = db.bookingDao().getAllOnce(accountId)
+        val dateKeys = allBookings
+            .filter { !it.isDeleted && it.journeyDate.isNotBlank() }
+            .map { it.journeyDate }
+            .distinct()
+            .ifEmpty { listOf(DateTimeUtils.todayDateString()) }
+        triggerDualBackupForDates(accountId, dateKeys, forceSave = true)
     }
 
-    suspend fun downloadAndVerifyBackup(fileItem: DriveFileItem): Result<BackupPreview> {
+    suspend fun retryCloudBackups(accountId: String): DualBackupResult = withContext(Dispatchers.IO) {
+        _backupBusy.value = true
+        try {
+            val state = prefs.stateFlow.first()
+            val token = prefs.getDecryptedSessionToken()
+            db.backupQueueDao().resetRetryableErrors(accountId)
+            val result = dualBackupCoordinator.processPendingCloudQueue(
+                accountId = accountId,
+                appwriteEndpoint = state.appwriteEndpoint,
+                appwriteProjectId = state.appwriteProjectId,
+                appwriteBucketId = state.appwriteBucketId,
+                sessionSecret = token,
+                isOnline = isNetworkAvailable()
+            )
+            if (result.needsRetry) {
+                AppwriteBackupWorker.enqueue(context)
+            }
+            result
+        } finally {
+            _backupBusy.value = false
+        }
+    }
+
+    suspend fun listLocalPhoneBackups(): List<LocalBackupFileItem> {
         val state = prefs.stateFlow.first()
-        val token = prefs.getDecryptedDriveToken()
-        if (token.isBlank()) return Result.failure(IllegalStateException("Google Drive is not connected."))
+        return localBackupStorage.listBackups(state.safBackupTreeUri)
+    }
 
-        return runCatching {
-            val raw = drive.downloadFileContent(token, fileItem.id).getOrThrow()
-            val envelope = JSONObject(raw)
-            val expectedHash = envelope.getString("sha256")
-            val ownerAccountId = envelope.optString("accountId", state.accountId)
-            val encryptedPayload = envelope.getString("payload")
+    suspend fun listAppwriteStorageBackups(): Result<List<AppwriteStorageFile>> {
+        val state = prefs.stateFlow.first()
+        val token = prefs.getDecryptedSessionToken()
+        if (state.appwriteProjectId.isBlank() || token.isBlank()) {
+            return Result.failure(IllegalStateException("Sign in to Appwrite Cloud to view remote Excel backups."))
+        }
+        return appwrite.listStorageFiles(
+            endpoint = state.appwriteEndpoint,
+            projectId = state.appwriteProjectId,
+            bucketId = state.appwriteBucketId,
+            sessionSecret = token
+        )
+    }
 
-            val decrypted = KeystoreCryptoManager.decryptBackupPayload(ownerAccountId, encryptedPayload)
-                ?: KeystoreCryptoManager.decryptBackupPayload(state.accountId, encryptedPayload)
-                ?: throw IllegalStateException("Decryption failed: backup does not match this account.")
+    suspend fun previewRestoreFromAppwriteFile(remoteFile: AppwriteStorageFile): Result<XlsxRestorePreview> {
+        val state = prefs.stateFlow.first()
+        val token = prefs.getDecryptedSessionToken()
+        if (state.appwriteProjectId.isBlank() || token.isBlank()) {
+            return Result.failure(IllegalStateException("Appwrite session required."))
+        }
+        return appwrite.downloadStorageFile(
+            endpoint = state.appwriteEndpoint,
+            projectId = state.appwriteProjectId,
+            bucketId = state.appwriteBucketId,
+            fileId = remoteFile.id,
+            sessionSecret = token
+        ).mapCatching { bytes ->
+            val parsed = XlsxReportGenerator.parseBookingsFromXlsx(bytes, state.accountId).getOrThrow()
+            XlsxRestorePreview(
+                sourceLabel = "Appwrite Cloud Storage",
+                fileName = remoteFile.name,
+                remoteFileId = remoteFile.id,
+                bookings = parsed,
+                totalRevenue = parsed.filter { it.bookingStatus != "Cancelled" }.sumOf { it.totalAmount }
+            )
+        }
+    }
 
-            val actualHash = KeystoreCryptoManager.sha256Hex(decrypted)
-            if (!actualHash.equals(expectedHash, ignoreCase = true)) {
-                throw IllegalStateException("Integrity verification failed (SHA-256 mismatch). Restoration aborted.")
+    suspend fun previewRestoreFromLocalItem(item: LocalBackupFileItem): Result<XlsxRestorePreview> {
+        val state = prefs.stateFlow.first()
+        return localBackupStorage.readBackupBytes(item).mapCatching { bytes ->
+            val parsed = XlsxReportGenerator.parseBookingsFromXlsx(bytes, state.accountId).getOrThrow()
+            XlsxRestorePreview(
+                sourceLabel = "Phone Storage (${item.folderPath})",
+                fileName = item.fileName,
+                bookings = parsed,
+                totalRevenue = parsed.filter { it.bookingStatus != "Cancelled" }.sumOf { it.totalAmount }
+            )
+        }
+    }
+
+    suspend fun previewRestoreFromUri(uri: Uri, displayName: String): Result<XlsxRestorePreview> = withContext(Dispatchers.IO) {
+        val state = prefs.stateFlow.first()
+        runCatching {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalStateException("Unable to read selected Excel file.")
+            val parsed = XlsxReportGenerator.parseBookingsFromXlsx(bytes, state.accountId).getOrThrow()
+            XlsxRestorePreview(
+                sourceLabel = "Selected Device File",
+                fileName = displayName,
+                bookings = parsed,
+                totalRevenue = parsed.filter { it.bookingStatus != "Cancelled" }.sumOf { it.totalAmount }
+            )
+        }
+    }
+
+    suspend fun downloadRemoteBackupToPhone(remoteFile: AppwriteStorageFile): Result<LocalBackupWriteResult> {
+        val state = prefs.stateFlow.first()
+        val token = prefs.getDecryptedSessionToken()
+        if (state.appwriteProjectId.isBlank() || token.isBlank()) {
+            return Result.failure(IllegalStateException("Appwrite session required."))
+        }
+        return appwrite.downloadStorageFile(
+            endpoint = state.appwriteEndpoint,
+            projectId = state.appwriteProjectId,
+            bucketId = state.appwriteBucketId,
+            fileId = remoteFile.id,
+            sessionSecret = token
+        ).mapCatching { bytes ->
+            val shortName = remoteFile.name.substringAfterLast('/')
+            val dateCandidate = shortName.removeSuffix(".xlsx").take(10)
+            localBackupStorage.saveXlsxBackup(
+                dateKey = if (DateTimeUtils.isValidDate(dateCandidate)) dateCandidate else DateTimeUtils.todayDateString(),
+                preferredFileName = shortName.ifBlank { "restored_backup.xlsx" },
+                bytes = bytes,
+                safTreeUri = state.safBackupTreeUri
+            ).getOrThrow()
+        }
+    }
+
+    suspend fun confirmRestoreXlsx(preview: XlsxRestorePreview): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val state = prefs.stateFlow.first()
+            val targetAcc = state.accountId
+            var insertedOrUpdated = 0
+            for (b in preview.bookings) {
+                val existingByCode = db.bookingDao().getByCode(targetAcc, b.bookingCode)
+                val finalEntity = if (existingByCode != null) {
+                    b.copy(
+                        id = existingByCode.id,
+                        accountId = targetAcc,
+                        version = existingByCode.version + 1,
+                        updatedAt = System.currentTimeMillis(),
+                        syncStatus = "PENDING_UPLOAD"
+                    )
+                } else {
+                    b.copy(accountId = targetAcc, syncStatus = "PENDING_UPLOAD")
+                }
+                db.bookingDao().upsert(finalEntity)
+                queueOp(targetAcc, "bookings", finalEntity.id, "UPSERT", bookingAdapter.toJson(finalEntity), finalEntity.version)
+                insertedOrUpdated++
             }
 
-            val bundle = backupAdapter.fromJson(decrypted)
-                ?: throw IllegalStateException("Invalid backup schema.")
-
-            BackupPreview(
-                driveFileId = fileItem.id,
-                fileName = fileItem.name,
-                exportedAt = bundle.exportedAt,
-                sha256Verified = true,
-                driverCount = bundle.drivers.size,
-                vehicleCount = bundle.vehicles.size,
-                bookingCount = bundle.bookings.size,
-                paymentCount = bundle.payments.size,
-                bundle = bundle
+            db.backupReportHistoryDao().upsertBackup(
+                BackupHistoryEntity(
+                    id = "RST-${UUID.randomUUID().toString().take(8)}",
+                    accountId = targetAcc,
+                    fileName = preview.fileName,
+                    remoteFileId = preview.remoteFileId,
+                    storageLocation = preview.sourceLabel,
+                    backupType = "RESTORE",
+                    sha256Checksum = "XLSX_RESTORED",
+                    sizeBytes = 0L,
+                    recordCount = insertedOrUpdated,
+                    status = "RESTORED"
+                )
             )
+            tryBackgroundSync()
+            "Restored $insertedOrUpdated booking(s) from ${preview.fileName}"
         }
-    }
-
-    suspend fun confirmAndRestoreBackup(preview: BackupPreview): Result<String> {
-        val state = prefs.stateFlow.first()
-        val targetAcc = state.accountId
-        val bundle = preview.bundle
-
-        db.driverDao().upsertAll(bundle.drivers.map { it.copy(accountId = targetAcc, syncStatus = "PENDING_UPLOAD") })
-        db.vehicleDao().upsertAll(bundle.vehicles.map { it.copy(accountId = targetAcc, syncStatus = "PENDING_UPLOAD") })
-        db.bookingDao().upsertAll(bundle.bookings.map { it.copy(accountId = targetAcc, syncStatus = "PENDING_UPLOAD") })
-        db.paymentDao().upsertAll(bundle.payments.map { it.copy(accountId = targetAcc, syncStatus = "PENDING_UPLOAD") })
-        db.statusHistoryDao().upsertAll(bundle.statusHistory.map { it.copy(accountId = targetAcc) })
-        bundle.settings?.let { db.whatsAppSettingsSyncDao().upsertSettings(it.copy(accountId = targetAcc)) }
-
-        // Rebuild today's and unique journey date reports
-        bundle.bookings.map { it.journeyDate }.distinct().take(10).forEach { date ->
-            generateReportForPeriod(targetAcc, "DAILY", date, autoUpload = false)
-        }
-
-        db.backupReportHistoryDao().upsertBackup(
-            BackupHistoryEntity(
-                id = "RST-${UUID.randomUUID().toString().take(8)}",
-                accountId = targetAcc,
-                fileName = preview.fileName,
-                driveFileId = preview.driveFileId,
-                backupType = "RESTORE",
-                sha256Checksum = "VERIFIED",
-                sizeBytes = 0L,
-                recordCount = preview.bookingCount + preview.driverCount + preview.vehicleCount,
-                status = "RESTORED"
-            )
-        )
-        return Result.success("Restored ${preview.bookingCount} bookings, ${preview.driverCount} drivers, ${preview.vehicleCount} vehicles.")
     }
 }

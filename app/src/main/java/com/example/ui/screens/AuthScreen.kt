@@ -41,7 +41,7 @@ fun AuthScreen(
     onLogin: (String, String) -> Unit,
     onSignUp: (String, String, String, String) -> Unit,
     onPasswordRecovery: (String) -> Unit,
-    onSaveAppwriteConfig: (String, String, String) -> Unit,
+    onSaveAppwriteConfig: (String, String, String, String) -> Unit,
     onToggleLanguage: (String) -> Unit
 ) {
     var mode by remember { mutableStateOf("LOGIN") } // LOGIN, SIGNUP, RECOVERY
@@ -264,9 +264,10 @@ fun AuthScreen(
             currentEndpoint = prefs.appwriteEndpoint,
             currentProjectId = prefs.appwriteProjectId,
             currentDbId = prefs.appwriteDatabaseId,
+            currentBucketId = prefs.appwriteBucketId,
             onDismiss = { showServerDialog = false },
-            onSave = { ep, pid, db ->
-                onSaveAppwriteConfig(ep, pid, db)
+            onSave = { ep, pid, db, bucket ->
+                onSaveAppwriteConfig(ep, pid, db, bucket)
                 showServerDialog = false
             }
         )
@@ -278,12 +279,14 @@ fun AppwriteServerDialog(
     currentEndpoint: String,
     currentProjectId: String,
     currentDbId: String,
+    currentBucketId: String = "mg_travels_excel_backups",
     onDismiss: () -> Unit,
-    onSave: (String, String, String) -> Unit
+    onSave: (String, String, String, String) -> Unit
 ) {
     var endpoint by remember { mutableStateOf(currentEndpoint) }
     var projectId by remember { mutableStateOf(currentProjectId) }
     var databaseId by remember { mutableStateOf(currentDbId) }
+    var bucketId by remember { mutableStateOf(currentBucketId) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -291,7 +294,7 @@ fun AppwriteServerDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Connect your Appwrite Cloud or self-hosted project for multi-device authentication & real-time database sync.",
+                    "Connect your Appwrite Cloud or self-hosted project for multi-device authentication, database sync, and Storage Excel backups.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -316,10 +319,17 @@ fun AppwriteServerDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedTextField(
+                    value = bucketId,
+                    onValueChange = { bucketId = it },
+                    label = { Text("Storage Bucket ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(endpoint, projectId, databaseId) }) {
+            Button(onClick = { onSave(endpoint, projectId, databaseId, bucketId) }) {
                 Text("Save")
             }
         },

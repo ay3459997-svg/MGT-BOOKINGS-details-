@@ -51,13 +51,13 @@ import java.util.Locale
 @Composable
 fun StatusPill(status: String, modifier: Modifier = Modifier) {
     val (bg, fg) = when (status) {
-        "Confirmed", "Available", "Fully Received", "UPLOADED", "SUCCESS" ->
+        "Confirmed", "Available", "Fully Received", "UPLOADED", "SUCCESS", "SUCCESSFUL", "SAVED_LOCAL", "UP_TO_DATE", "CONNECTED" ->
             Color(0xFFDCFCE7) to Color(0xFF15803D)
-        "Ongoing", "On Trip", "Partially Paid" ->
+        "Ongoing", "On Trip", "Partially Paid", "UPLOADING" ->
             Color(0xFFDBEAFE) to Color(0xFF1D4ED8)
         "Completed", "RESTORED" ->
             Color(0xFFCCFBF1) to Color(0xFF0F766E)
-        "Cancelled", "ERROR", "OFFLINE", "CONFLICT" ->
+        "Cancelled", "ERROR", "FAILED", "CONFLICT", "NEEDS_RECONNECT", "FAILED_RETRY", "NOT_CONNECTED" ->
             Color(0xFFFEE2E2) to Color(0xFFB91C1C)
         else ->
             Color(0xFFFEF3C7) to Color(0xFFB45309)

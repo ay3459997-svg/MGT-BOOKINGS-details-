@@ -1,8 +1,8 @@
 package com.example.ui.screens
 
-import android.app.Activity
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,8 +14,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.AppLanguage
@@ -23,179 +23,339 @@ import com.example.core.AppPreferencesState
 import com.example.core.DateTimeUtils
 import com.example.core.bi
 import com.example.data.local.*
-import com.example.data.remote.DriveFileItem
-import com.example.data.remote.DriveFolderStructure
-import com.example.data.repository.BackupPreview
+import com.example.data.remote.AppwriteClient
+import com.example.data.remote.AppwriteStorageFile
 import com.example.data.repository.SyncConflict
+import com.example.data.repository.XlsxRestorePreview
+import com.example.domain.LocalBackupFileItem
 import com.example.ui.components.ConflictResolverModal
+import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.RoyalCobalt
+import com.example.ui.theme.SoftAmberBg
 import com.example.ui.theme.SoftEmeraldBg
 import com.example.ui.theme.StatusCancelled
+import com.example.ui.theme.StatusPending
 import com.example.ui.theme.WhatsAppGreen
-import com.google.android.gms.auth.api.identity.AuthorizationRequest
-import com.google.android.gms.auth.api.identity.Identity
-import com.google.android.gms.common.api.Scope
 
 @Composable
-fun GoogleDriveBackupScreen(
+fun DualBackupScreen(
     prefs: AppPreferencesState,
-    driveProgress: Float?,
-    driveBackups: List<DriveFileItem>,
+    backupBusy: Boolean,
+    cloudQueue: List<BackupQueueEntity>,
+    appwriteFiles: List<AppwriteStorageFile>,
+    localFiles: List<LocalBackupFileItem>,
     backupHistory: List<BackupHistoryEntity>,
-    backupPreview: BackupPreview?,
+    restorePreview: XlsxRestorePreview?,
     lang: AppLanguage,
-    onDriveAuthorized: (String, String) -> Unit,
-    onDisconnectDrive: () -> Unit,
+    onSetBackupToggles: (Boolean, Boolean) -> Unit,
+    onSelectSafFolder: (Uri) -> Unit,
     onBackupNow: () -> Unit,
-    onRefreshDriveList: () -> Unit,
-    onPreviewRestore: (DriveFileItem) -> Unit,
+    onRetryCloud: () -> Unit,
+    onRefreshLists: () -> Unit,
+    onDownloadAppwriteToPhone: (AppwriteStorageFile) -> Unit,
+    onPreviewRestoreAppwrite: (AppwriteStorageFile) -> Unit,
+    onPreviewRestoreLocal: (LocalBackupFileItem) -> Unit,
+    onPreviewRestoreUri: (Uri, String) -> Unit,
     onDismissPreview: () -> Unit,
-    onConfirmRestore: () -> Unit,
-    onSetDriveToggles: (Boolean, Boolean) -> Unit
+    onConfirmRestore: () -> Unit
 ) {
     val context = LocalContext.current
-    var authError by remember { mutableStateOf<String?>(null) }
 
-    val authLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartIntentSenderForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            runCatching {
-                val authRes = Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(result.data)
-                val token = authRes.accessToken
-                if (!token.isNullOrBlank()) {
-                    onDriveAuthorized(prefs.email, token)
-                } else {
-                    authError = "Google Drive access token was empty."
-                }
-            }.onFailure { authError = it.message }
-        } else {
-            authError = "Google Drive authorization cancelled."
+    val safFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) onSelectSafFolder(uri)
+    }
+
+    val importXlsxLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val displayName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            } ?: "imported_backup.xlsx"
+            onPreviewRestoreUri(uri, displayName)
         }
     }
 
-    fun requestDriveAuthorization() {
-        authError = null
-        val req = AuthorizationRequest.builder()
-            .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.file")))
-            .build()
-        Identity.getAuthorizationClient(context)
-            .authorize(req)
-            .addOnSuccessListener { authRes ->
-                if (authRes.hasResolution()) {
-                    val pendingIntent = authRes.pendingIntent
-                    if (pendingIntent != null) {
-                        authLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
-                    }
-                } else {
-                    val token = authRes.accessToken
-                    if (!token.isNullOrBlank()) {
-                        onDriveAuthorized(prefs.email, token)
-                    } else {
-                        authError = "No access token returned by Google Play Services."
-                    }
-                }
-            }
-            .addOnFailureListener { err ->
-                authError = "OAuth unavailable on this device: ${err.message}"
-            }
-    }
+    val pendingQueueCount = remember(cloudQueue) { cloudQueue.count { it.status != "UPLOADED" } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Overview Actions Card
         item {
             ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(Icons.Default.AddToDrive, contentDescription = null, tint = WhatsAppGreen, modifier = Modifier.size(32.dp))
+                        Icon(Icons.Default.Backup, contentDescription = null, tint = RoyalCobalt, modifier = Modifier.size(30.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("Google Drive Cloud Backup", style = MaterialTheme.typography.titleLarge)
+                            Text(bi(lang, "Dual Backup System", "दोहरा बैकअप सिस्टम"), style = MaterialTheme.typography.titleLarge)
                             Text(
-                                if (prefs.driveConnectedEmail.isBlank()) "Not connected" else "Connected: ${prefs.driveConnectedEmail}",
+                                bi(lang, "Independent Phone Storage & Appwrite Cloud Storage", "फ़ोन और Appwrite क्लाउड बैकअप स्वतंत्र रूप से काम करते हैं"),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (prefs.driveConnectedEmail.isBlank()) StatusCancelled else WhatsAppGreen
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
 
-                    Text(
-                        "Last Backup: ${DateTimeUtils.formatDateTime12(prefs.lastBackupTimeMillis)}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(bi(lang, "Automatic Scheduled Backups", "स्वचालित बैकअप"), style = MaterialTheme.typography.bodyMedium)
-                        Switch(checked = prefs.driveAutoBackup, onCheckedChange = { onSetDriveToggles(it, prefs.driveAutoUploadReports) })
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(bi(lang, "Auto-Upload Excel & PDFs", "Excel और PDF स्वतः अपलोड"), style = MaterialTheme.typography.bodyMedium)
-                        Switch(checked = prefs.driveAutoUploadReports, onCheckedChange = { onSetDriveToggles(prefs.driveAutoBackup, it) })
+                    if (backupBusy) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
 
-                    if (driveProgress != null) {
-                        LinearProgressIndicator(progress = { driveProgress }, modifier = Modifier.fillMaxWidth())
-                    }
-
-                    authError?.let {
-                        Text(it, color = StatusCancelled, style = MaterialTheme.typography.bodySmall)
-                    }
-
-                    if (prefs.driveConnectedEmail.isBlank()) {
-                        Button(onClick = { requestDriveAuthorization() }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.LockOpen, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Connect Google Drive (OAuth 2.0)")
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onBackupNow,
+                            enabled = !backupBusy,
+                            modifier = Modifier.weight(1f).testTag("dual_backup_now_button")
+                        ) {
+                            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(bi(lang, "Backup Now", "अभी बैकअप लें"))
                         }
-                    } else {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = onBackupNow, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Backup Now")
-                            }
-                            OutlinedButton(onClick = onRefreshDriveList, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Restore Data")
-                            }
+                        OutlinedButton(
+                            onClick = onRetryCloud,
+                            enabled = !backupBusy && pendingQueueCount > 0,
+                            modifier = Modifier.weight(1f).testTag("retry_cloud_backup_button")
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (pendingQueueCount > 0) "Retry Cloud ($pendingQueueCount)" else "Retry Cloud")
                         }
-                        TextButton(onClick = onDisconnectDrive) {
-                            Text("Disconnect Google Drive", color = StatusCancelled)
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onRefreshLists,
+                            modifier = Modifier.weight(1f).testTag("refresh_backups_button")
+                        ) {
+                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(bi(lang, "Refresh", "रीफ्रेश"))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                importXlsxLauncher.launch(
+                                    arrayOf(
+                                        AppwriteClient.XLSX_MIME,
+                                        "application/octet-stream",
+                                        "*/*"
+                                    )
+                                )
+                            },
+                            modifier = Modifier.weight(1f).testTag("import_xlsx_restore_button")
+                        ) {
+                            Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(bi(lang, "Import .xlsx", ".xlsx रीस्टोर"))
                         }
                     }
                 }
             }
         }
 
-        // Folder Structure Display
+        // A. Local Phone Backup Status Card
         item {
-            ElevatedCard(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Managed Google Drive Folder Tree", style = MaterialTheme.typography.titleSmall, color = RoyalCobalt)
-                    Text("📁 ${DriveFolderStructure.ROOT}/", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
-                    DriveFolderStructure.ALL_SUBFOLDERS.forEach { folder ->
-                        Text("   ├── 📁 $folder/", style = MaterialTheme.typography.bodySmall)
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.PhoneAndroid, contentDescription = null, tint = WhatsAppGreen)
+                            Text(bi(lang, "Local Backup", "फ़ोन बैकअप"), style = MaterialTheme.typography.titleMedium)
+                        }
+                        StatusPill(prefs.localBackupStatus)
+                    }
+                    Text(
+                        prefs.localBackupMessage.ifBlank { "Saves .xlsx files automatically to Documents/MG TRAVELS/Backups/<Year>/<Month>/ (never overwrites or auto-deletes)." },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (prefs.localBackupStatus == "FAILED") StatusCancelled else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Last Local Backup: ${DateTimeUtils.formatDateTime12(prefs.lastLocalBackupTimeMillis)}",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Text(
+                        "Folder: Documents/MG TRAVELS/Backups/<Year>/<Month>/",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoyalCobalt
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(bi(lang, "Auto Local Backup (Offline Supported)", "ऑटो फ़ोन बैकअप (ऑफ़लाइन)"), style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = prefs.autoLocalBackup,
+                            onCheckedChange = { onSetBackupToggles(it, prefs.autoCloudBackup) }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { safFolderLauncher.launch(null) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (prefs.safBackupTreeUri.isBlank()) "Choose Additional SAF Folder (Optional)"
+                            else "Change Custom SAF Folder"
+                        )
                     }
                 }
             }
         }
 
-        if (driveBackups.isNotEmpty()) {
-            item { Text("Available Cloud Backups on Drive", style = MaterialTheme.typography.titleMedium) }
-            items(driveBackups, key = { it.id }) { file ->
-                ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(Modifier.weight(1f)) {
-                            Text(file.name, fontWeight = FontWeight.SemiBold)
-                            Text("${file.size / 1024} KB • ${file.modifiedTime}", style = MaterialTheme.typography.labelSmall)
-                            if (file.description.isNotBlank()) Text(file.description, style = MaterialTheme.typography.labelSmall)
+        // B. Appwrite Cloud Storage Backup Status Card
+        item {
+            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.CloudUpload, contentDescription = null, tint = RoyalCobalt)
+                            Text(bi(lang, "Cloud Backup (Appwrite)", "क्लाउड बैकअप (Appwrite)"), style = MaterialTheme.typography.titleMedium)
                         }
-                        FilledTonalButton(onClick = { onPreviewRestore(file) }) {
-                            Text("Verify & Restore")
+                        StatusPill(prefs.cloudBackupStatus)
+                    }
+                    Surface(
+                        color = when (prefs.cloudBackupStatus) {
+                            "FAILED" -> StatusCancelled.copy(alpha = 0.08f)
+                            "PENDING" -> SoftAmberBg
+                            "SUCCESSFUL" -> SoftEmeraldBg
+                            else -> MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            prefs.cloudBackupMessage.ifBlank {
+                                if (prefs.appwriteProjectId.isBlank()) "Configure Appwrite Project ID & Storage Bucket to enable cloud Excel backups."
+                                else "Automatically uploads daily .xlsx backups to Appwrite Storage with retry."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when (prefs.cloudBackupStatus) {
+                                "FAILED" -> StatusCancelled
+                                "PENDING" -> StatusPending
+                                "SUCCESSFUL" -> WhatsAppGreen
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    Text(
+                        "Last Cloud Backup: ${DateTimeUtils.formatDateTime12(prefs.lastCloudBackupTimeMillis)}",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Text(
+                        "Path: ${AppwriteClient.APPWRITE_EXCEL_ROOT}/<Year>/<Month>/<dd-MM-yyyy>.xlsx • Bucket: ${prefs.appwriteBucketId}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoyalCobalt
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(bi(lang, "Auto Appwrite Cloud Backup", "ऑटो Appwrite क्लाउड बैकअप"), style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = prefs.autoCloudBackup,
+                            onCheckedChange = { onSetBackupToggles(prefs.autoLocalBackup, it) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Queued Cloud Uploads
+        if (cloudQueue.isNotEmpty()) {
+            item { Text("Cloud Upload Queue (${AppwriteClient.APPWRITE_EXCEL_ROOT}/)", style = MaterialTheme.typography.titleMedium) }
+            items(cloudQueue, key = { it.id }) { q ->
+                ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(q.remoteFileName, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    "${q.bookingCount} booking(s) • Attempts: ${q.retryCount}",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            StatusPill(q.status)
+                        }
+                        if (q.lastError.isNotBlank()) {
+                            Text(q.lastError, color = StatusCancelled, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Appwrite Cloud Storage Files
+        item {
+            Text(bi(lang, "Appwrite Cloud Storage Excel Backups", "Appwrite क्लाउड Excel बैकअप"), style = MaterialTheme.typography.titleMedium)
+        }
+        if (appwriteFiles.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    icon = Icons.Default.CloudQueue,
+                    title = bi(lang, "No Cloud Excel Files Listed", "कोई क्लाउड Excel फ़ाइल नहीं मिली"),
+                    subtitle = bi(lang, "Connect Appwrite Cloud Storage and run Backup Now to upload year/month Excel backups.", "Appwrite से कनेक्ट करें और Backup Now दबाएं।")
+                )
+            }
+        } else {
+            items(appwriteFiles, key = { it.id }) { file ->
+                ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(Modifier.weight(1f)) {
+                                Text(file.name, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                                Text("${(file.sizeOriginal / 1024).coerceAtLeast(1)} KB • ${file.updatedAt}", style = MaterialTheme.typography.labelSmall)
+                            }
+                            StatusPill("UPLOADED")
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { onDownloadAppwriteToPhone(file) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Save to Phone")
+                            }
+                            FilledTonalButton(
+                                onClick = { onPreviewRestoreAppwrite(file) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Restore")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local Phone Backups
+        item {
+            Text(bi(lang, "Local Phone Backups (Documents/MG TRAVELS/Backups/)", "फ़ोन में सहेजे गए बैकअप"), style = MaterialTheme.typography.titleMedium)
+        }
+        if (localFiles.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    icon = Icons.Default.Folder,
+                    title = bi(lang, "No Local Phone Backups Yet", "अभी कोई फ़ोन बैकअप नहीं"),
+                    subtitle = bi(lang, "Save any booking or tap Backup Now to create non-overwriting .xlsx backups on your phone.", "बुकिंग सहेजें या Backup Now पर टैप करें।")
+                )
+            }
+        } else {
+            items(localFiles, key = { it.id }) { item ->
+                ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(item.fileName, fontWeight = FontWeight.SemiBold)
+                            Text("${item.folderPath} • ${(item.sizeBytes / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.labelSmall)
+                        }
+                        FilledTonalButton(onClick = { onPreviewRestoreLocal(item) }) {
+                            Text("Restore")
                         }
                     }
                 }
@@ -203,13 +363,13 @@ fun GoogleDriveBackupScreen(
         }
 
         if (backupHistory.isNotEmpty()) {
-            item { Text("Backup & Restore History", style = MaterialTheme.typography.titleMedium) }
-            items(backupHistory, key = { it.id }) { b ->
+            item { Text(bi(lang, "Backup & Restore Audit Log", "बैकअप इतिहास"), style = MaterialTheme.typography.titleMedium) }
+            items(backupHistory.take(25), key = { it.id }) { b ->
                 ElevatedCard(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(b.fileName, fontWeight = FontWeight.SemiBold)
-                            Text("${b.recordCount} records • SHA-256: ${b.sha256Checksum.take(12)}...", style = MaterialTheme.typography.labelSmall)
+                            Text(b.fileName, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                            Text("${b.storageLocation} • ${b.recordCount} record(s) • ${DateTimeUtils.formatDateTime12(b.createdAt)}", style = MaterialTheme.typography.labelSmall)
                         }
                         StatusPill(b.status)
                     }
@@ -220,32 +380,28 @@ fun GoogleDriveBackupScreen(
         item { Spacer(Modifier.height(72.dp)) }
     }
 
-    backupPreview?.let { prev ->
+    restorePreview?.let { prev ->
         AlertDialog(
             onDismissRequest = onDismissPreview,
             icon = { Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = WhatsAppGreen) },
-            title = { Text("Backup Verified • Confirm Restore") },
+            title = { Text("Excel Backup Verified • Restore?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Surface(color = SoftEmeraldBg, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            "SHA-256 Integrity & AES-256-GCM Decryption Verified",
+                            "Parsed ${prev.bookings.size} booking record(s) from ${prev.sourceLabel}",
                             color = WhatsAppGreen,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(10.dp),
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
-                    Text("File: ${prev.fileName}")
-                    Text("Created: ${DateTimeUtils.formatDateTime12(prev.exportedAt)}")
-                    Text("• Bookings: ${prev.bookingCount}")
-                    Text("• Drivers: ${prev.driverCount}")
-                    Text("• Vehicles: ${prev.vehicleCount}")
-                    Text("• Payments: ${prev.paymentCount}")
+                    Text("File: ${prev.fileName}", style = MaterialTheme.typography.bodySmall)
+                    Text("Total Booking Value: ${DateTimeUtils.formatInr(prev.totalRevenue)}", fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Warning: Restoring will merge/overwrite matching local records and rebuild Excel reports.",
+                        "Matching booking codes will be updated and new bookings added without deleting unrelated local records, then queued for Appwrite sync.",
                         style = MaterialTheme.typography.labelSmall,
-                        color = StatusCancelled
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             },
@@ -329,7 +485,7 @@ fun SettingsScreen(
     lang: AppLanguage,
     onSetTheme: (String) -> Unit,
     onSetLanguage: (String) -> Unit,
-    onSaveAppwrite: (String, String, String) -> Unit,
+    onSaveAppwrite: (String, String, String, String) -> Unit,
     onSaveMapProviders: (String, String) -> Unit,
     onSetDailyNotifs: (Boolean) -> Unit,
     onRefreshSessions: () -> Unit,
@@ -381,6 +537,7 @@ fun SettingsScreen(
                     Text("Appwrite Cloud Configuration", style = MaterialTheme.typography.titleSmall, color = RoyalCobalt)
                     Text("Endpoint: ${prefs.appwriteEndpoint}", style = MaterialTheme.typography.bodySmall)
                     Text("Project ID: ${prefs.appwriteProjectId.ifBlank { "Not Configured (Offline Vault)" }}", style = MaterialTheme.typography.bodySmall)
+                    Text("Database: ${prefs.appwriteDatabaseId} • Bucket: ${prefs.appwriteBucketId}", style = MaterialTheme.typography.bodySmall)
                     OutlinedButton(onClick = { showAppwriteDialog = true }) {
                         Text("Configure Appwrite Server")
                     }
@@ -445,9 +602,10 @@ fun SettingsScreen(
             currentEndpoint = prefs.appwriteEndpoint,
             currentProjectId = prefs.appwriteProjectId,
             currentDbId = prefs.appwriteDatabaseId,
+            currentBucketId = prefs.appwriteBucketId,
             onDismiss = { showAppwriteDialog = false },
-            onSave = { ep, pid, db ->
-                onSaveAppwrite(ep, pid, db)
+            onSave = { ep, pid, db, bucket ->
+                onSaveAppwrite(ep, pid, db, bucket)
                 showAppwriteDialog = false
             }
         )

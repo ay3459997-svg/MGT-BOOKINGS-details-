@@ -61,9 +61,8 @@ val ALL_DESTINATIONS = listOf(
     NavDestination("analytics", "Analytics", "विश्लेषण", Icons.Default.Analytics),
     NavDestination("excel_reports", "Excel Reports", "Excel रिपोर्ट", Icons.Default.TableChart),
     NavDestination("notifications", "Notifications", "सूचनाएं", Icons.Default.Notifications),
-    NavDestination("akku", "AKKU AI", "AKKU एआई", Icons.Default.AutoAwesome),
     NavDestination("maps", "Maps", "मैप्स", Icons.Default.Map),
-    NavDestination("drive_backup", "Drive Backup", "Drive बैकअप", Icons.Default.AddToDrive),
+    NavDestination("backup_center", "Backups", "बैकअप", Icons.Default.CloudUpload),
     NavDestination("sync_status", "Sync Status", "सिंक स्थिति", Icons.Default.CloudSync),
     NavDestination("settings", "Settings", "सेटिंग्स", Icons.Default.Settings)
 )
@@ -89,12 +88,11 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val conflicts by viewModel.conflicts.collectAsStateWithLifecycle()
-    val driveProgress by viewModel.driveProgress.collectAsStateWithLifecycle()
-    val driveBackups by viewModel.driveBackups.collectAsStateWithLifecycle()
-    val backupPreview by viewModel.backupPreview.collectAsStateWithLifecycle()
-    val akkuMessages by viewModel.akkuMessages.collectAsStateWithLifecycle()
-    val akkuLoading by viewModel.akkuLoading.collectAsStateWithLifecycle()
-    val akkuVoiceReply by viewModel.akkuVoiceReplyEnabled.collectAsStateWithLifecycle()
+    val backupBusy by viewModel.backupBusy.collectAsStateWithLifecycle()
+    val cloudBackupQueue by viewModel.cloudBackupQueue.collectAsStateWithLifecycle()
+    val appwriteStorageBackups by viewModel.appwriteStorageBackups.collectAsStateWithLifecycle()
+    val localPhoneBackups by viewModel.localPhoneBackups.collectAsStateWithLifecycle()
+    val xlsxRestorePreview by viewModel.xlsxRestorePreview.collectAsStateWithLifecycle()
     val authBusy by viewModel.authBusy.collectAsStateWithLifecycle()
 
     val lang = if (prefs.languageCode == "hi") AppLanguage.HI else AppLanguage.EN
@@ -160,6 +158,9 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
             fun navigateTo(route: String) {
                 if (route != "add_booking") editingBooking = null
                 currentRoute = route
+                if (route == "backup_center") {
+                    viewModel.refreshAllBackupLists()
+                }
             }
 
             val mainContent: @Composable () -> Unit = {
@@ -226,40 +227,17 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
                         }
                     },
                     floatingActionButton = {
-                        Column(
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            // Persistent Floating AKKU Assistant Button across the app
-                            if (currentRoute != "akku") {
-                                SmallFloatingActionButton(
-                                    onClick = { navigateTo("akku") },
-                                    containerColor = DeepNavySidebar,
-                                    contentColor = Color.White,
-                                    modifier = Modifier.testTag("floating_akku_button")
-                                ) {
-                                    Row(
-                                        Modifier.padding(horizontal = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(Icons.Default.AutoAwesome, contentDescription = "AKKU AI Assistant", modifier = Modifier.size(18.dp))
-                                        Text("AKKU", style = MaterialTheme.typography.labelLarge)
-                                    }
-                                }
-                            }
-                            if (currentRoute == "dashboard" || currentRoute == "bookings") {
-                                FloatingActionButton(
-                                    onClick = {
-                                        editingBooking = null
-                                        navigateTo("add_booking")
-                                    },
-                                    containerColor = RoyalCobalt,
-                                    contentColor = Color.White,
-                                    modifier = Modifier.testTag("fab_add_booking")
-                                ) {
-                                    Icon(Icons.Default.Add, contentDescription = "Add Booking")
-                                }
+                        if (currentRoute == "dashboard" || currentRoute == "bookings") {
+                            FloatingActionButton(
+                                onClick = {
+                                    editingBooking = null
+                                    navigateTo("add_booking")
+                                },
+                                containerColor = RoyalCobalt,
+                                contentColor = Color.White,
+                                modifier = Modifier.testTag("fab_add_booking")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "Add Booking")
                             }
                         }
                     }
@@ -349,13 +327,11 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
                             )
                             "analytics" -> AnalyticsScreen(
                                 bookings = bookings,
+                                payments = payments,
                                 drivers = drivers,
                                 vehicles = vehicles,
                                 lang = lang,
-                                onAskAkkuExplain = { prompt ->
-                                    navigateTo("akku")
-                                    viewModel.askAkku(prompt)
-                                }
+                                onExportAnalyticsExcel = viewModel::exportAnalyticsExcel
                             )
                             "excel_reports" -> ExcelReportsScreen(
                                 reports = reportHistory,
@@ -364,22 +340,13 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
                                 onShareFile = viewModel::shareGeneratedFile
                             )
                             "notifications" -> NotificationsScreen(
+                                prefs = prefs,
                                 notifications = notifications,
                                 lang = lang,
                                 onRunScanNow = viewModel::runReminderScanNow,
                                 onMarkRead = viewModel::markNotificationRead,
-                                onMarkAllRead = viewModel::markAllNotificationsRead
-                            )
-                            "akku" -> AkkuChatScreen(
-                                messages = akkuMessages,
-                                loading = akkuLoading,
-                                voiceReplyEnabled = akkuVoiceReply,
-                                lang = lang,
-                                onSendMessage = viewModel::askAkku,
-                                onConfirmAction = viewModel::confirmAkkuAction,
-                                onToggleVoiceReply = viewModel::toggleAkkuVoiceReply,
-                                onClearChat = viewModel::clearAkkuChat,
-                                onNavigate = ::navigateTo
+                                onMarkAllRead = viewModel::markAllNotificationsRead,
+                                onUpdateReminderSettings = viewModel::setReminderSettings
                             )
                             "maps" -> MapsExplorerScreen(
                                 lang = lang,
@@ -387,21 +354,26 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
                                 onReverseGeocode = viewModel::reverseGeocode,
                                 onCalculateRoute = viewModel::calculateRoadRoute
                             )
-                            "drive_backup" -> GoogleDriveBackupScreen(
+                            "backup_center" -> DualBackupScreen(
                                 prefs = prefs,
-                                driveProgress = driveProgress,
-                                driveBackups = driveBackups,
+                                backupBusy = backupBusy,
+                                cloudQueue = cloudBackupQueue,
+                                appwriteFiles = appwriteStorageBackups,
+                                localFiles = localPhoneBackups,
                                 backupHistory = backupHistory,
-                                backupPreview = backupPreview,
+                                restorePreview = xlsxRestorePreview,
                                 lang = lang,
-                                onDriveAuthorized = viewModel::saveDriveTokenFromOAuth,
-                                onDisconnectDrive = viewModel::disconnectDrive,
-                                onBackupNow = viewModel::triggerDriveBackupNow,
-                                onRefreshDriveList = viewModel::refreshDriveBackupsList,
-                                onPreviewRestore = viewModel::previewDriveBackupForRestore,
-                                onDismissPreview = viewModel::dismissBackupPreview,
-                                onConfirmRestore = viewModel::confirmRestoreBackup,
-                                onSetDriveToggles = viewModel::setDriveToggles
+                                onSetBackupToggles = viewModel::setBackupToggles,
+                                onSelectSafFolder = viewModel::setSafBackupTreeUri,
+                                onBackupNow = viewModel::backupNowDual,
+                                onRetryCloud = viewModel::retryCloudBackupsNow,
+                                onRefreshLists = viewModel::refreshAllBackupLists,
+                                onDownloadAppwriteToPhone = viewModel::downloadAppwriteFileToPhone,
+                                onPreviewRestoreAppwrite = viewModel::previewRestoreFromAppwrite,
+                                onPreviewRestoreLocal = viewModel::previewRestoreFromLocal,
+                                onPreviewRestoreUri = viewModel::previewRestoreFromUri,
+                                onDismissPreview = viewModel::dismissRestorePreview,
+                                onConfirmRestore = viewModel::confirmRestoreXlsx
                             )
                             "sync_status" -> SyncStatusScreen(
                                 prefs = prefs,
@@ -433,7 +405,6 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
             }
 
             if (isWideScreen) {
-                // Dark Navy Desktop/Tablet Sidebar Layout (matching mockup!)
                 Row(Modifier.fillMaxSize()) {
                     DarkSidebarNavigation(
                         currentRoute = currentRoute,

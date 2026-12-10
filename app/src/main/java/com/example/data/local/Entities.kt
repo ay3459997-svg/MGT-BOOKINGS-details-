@@ -15,7 +15,7 @@ data class AccountEntity(
     val username: String,
     val email: String,
     val displayName: String,
-    val passwordHash: String = "", // PBKDF2/SHA-256 salted hash for offline vault only; never plain-text
+    val passwordHash: String = "", // Salted SHA-256 hash for offline verification only; never plain-text
     val isActive: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
@@ -224,7 +224,7 @@ data class NotificationEntity(
 )
 
 /**
- * 10. Backup history
+ * 10. Dual Backup history (Local Phone Storage + Appwrite Cloud Storage)
  */
 @JsonClass(generateAdapter = true)
 @Entity(tableName = "backup_history", indices = [Index("accountId")])
@@ -232,12 +232,13 @@ data class BackupHistoryEntity(
     @PrimaryKey val id: String,
     val accountId: String,
     val fileName: String,
-    val driveFileId: String = "",
-    val backupType: String = "COMPLETE", // COMPLETE, REPORT, RECEIPT
+    val remoteFileId: String = "",
+    val storageLocation: String = "APPWRITE_STORAGE", // APPWRITE_STORAGE, LOCAL_PHONE
+    val backupType: String = "XLSX_BACKUP", // XLSX_BACKUP, XLSX_LOCAL, RESTORE, REPORT
     val sha256Checksum: String,
     val sizeBytes: Long,
     val recordCount: Int,
-    val status: String, // UPLOADED, PENDING_RETRY, FAILED, RESTORED
+    val status: String, // UPLOADED, SAVED_LOCAL, PENDING, FAILED, RESTORED
     val errorMessage: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
@@ -251,10 +252,11 @@ data class ReportHistoryEntity(
     @PrimaryKey val id: String,
     val accountId: String,
     val fileName: String,
-    val periodType: String, // DAILY, WEEKLY, MONTHLY, YEARLY
-    val periodKey: String,  // DD-MM-YYYY or MM-YYYY or YYYY
+    val periodType: String, // DAILY, WEEKLY, MONTHLY, YEARLY, CUSTOM_RANGE, INCOME, PENDING_PAYMENT, ANALYTICS
+    val periodKey: String,  // DD-MM-YYYY or MM-YYYY or YYYY or range
     val localFilePath: String,
-    val driveFileId: String = "",
+    val remoteFileId: String = "",
+    val storageLocation: String = "LOCAL_PHONE", // LOCAL_PHONE, APPWRITE_AND_LOCAL
     val bookingCount: Int,
     val totalRevenue: Double,
     val totalReceived: Double,
@@ -295,8 +297,9 @@ data class AppSettingsEntity(
     val defaultPerKmRate: Double = 14.0,
     val defaultNightCharge: Double = 300.0,
     val defaultDriverAllowance: Double = 400.0,
-    val autoDriveBackupEnabled: Boolean = true,
-    val autoExcelUploadEnabled: Boolean = true,
+    val autoLocalBackupEnabled: Boolean = true,
+    val autoCloudBackupEnabled: Boolean = true,
+    val reminderHoursBefore: Int = 2,
     val expiryReminderDays: Int = 15,
     val languageCode: String = "en",
     val updatedAt: Long = System.currentTimeMillis(),
@@ -339,18 +342,20 @@ data class PendingSyncOpEntity(
 )
 
 /**
- * Local durable queue for Google Drive .xlsx booking backups (MG TRAVELS Backups)
+ * Durable Appwrite Cloud Storage .xlsx backup queue (MG-TRAVELS-EXCEL/<Year>/<Month>/<dd-MM-yyyy>.xlsx)
  */
-@Entity(tableName = "drive_backup_queue", indices = [Index("accountId")])
-data class DriveBackupQueueEntity(
+@Entity(tableName = "cloud_backup_queue", indices = [Index("accountId")])
+data class BackupQueueEntity(
     @PrimaryKey val id: String, // XLSX_<accountId>_<periodKey>
     val accountId: String,
-    val periodKey: String, // DD-MM-YYYY
-    val fileName: String,  // MG_TRAVELS_DD-MM-YYYY.xlsx
+    val periodKey: String, // dd-MM-yyyy
+    val remoteFileName: String, // MG-TRAVELS-EXCEL/2026/December/10-12-2026.xlsx
+    val displayFileName: String, // 10-12-2026.xlsx
     val localFilePath: String,
     val sha256Checksum: String,
     val bookingCount: Int,
-    val status: String = "QUEUED", // QUEUED, UPLOADING, FAILED_RETRY, NEEDS_RECONNECT, UPLOADED
+    val status: String = "PENDING", // PENDING, UPLOADING, FAILED_RETRY, UPLOADED
+    val remoteFileId: String = "",
     val retryCount: Int = 0,
     val lastError: String = "",
     val updatedAt: Long = System.currentTimeMillis()

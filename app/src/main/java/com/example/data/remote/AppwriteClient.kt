@@ -1,13 +1,16 @@
 package com.example.data.remote
 
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class AppwriteAuthResult(
@@ -30,29 +33,57 @@ data class AppwriteSessionInfo(
 
 data class AppwriteDoc(
     val id: String,
-    val data: JSONObject,
+    val data: Map<String, Any?>,
+    val updatedAt: String
+) {
+    fun toJsonString(): String = AppwriteClient.mapAdapter.toJson(data)
+}
+
+data class AppwriteStorageFile(
+    val id: String,
+    val bucketId: String,
+    val name: String,
+    val signature: String,
+    val mimeType: String,
+    val sizeOriginal: Long,
+    val createdAt: String,
     val updatedAt: String
 )
 
-/**
- * Pure OkHttp Appwrite Cloud REST API v1 client supporting:
- * - Account signup, email/username login, password recovery, session management & device revocation
- * - Multi-device database document sync with X-Appwrite-Project & X-Appwrite-Session auth
- * - Account-level document permissions (read/write/update/delete restricted to user:<id>)
- */
-class AppwriteClient {
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build()
+class AppwriteHttpException(val statusCode: Int, message: String) : IllegalStateException(message)
 
+/**
+ * Pure OkHttp + Moshi Appwrite Cloud REST API v1 client supporting:
+ * - User signup, email login, password recovery, multi-device sessions & revocation
+ * - Database document sync with pagination & user-scoped read/update/delete permissions
+ * - Storage bucket upload, listing, download & delete for automatic Excel backups
+ *
+ * Security: Uses ONLY client-side Project ID + Endpoint + per-user X-Appwrite-Session.
+ * Never holds or sends any Appwrite server API keys.
+ */
+class AppwriteClient(
+    private val http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private fun cleanEndpoint(endpoint: String): String =
         endpoint.trim().trimEnd('/').let {
             if (it.endsWith("/v1")) it else "$it/v1"
         }
+
+    private fun parseMap(raw: String): Map<String, Any?> =
+        if (raw.isBlank()) emptyMap()
+        else runCatching { mapAdapter.fromJson(raw) }.getOrNull().orEmpty()
+
+    private fun extractErrorMessage(bodyStr: String, fallback: String): String {
+        val map = parseMap(bodyStr)
+        val msg = map["message"]?.toString()?.trim()
+        return if (!msg.isNullOrBlank()) msg else fallback
+    }
 
     suspend fun createAccountAndLogin(
         endpoint: String,
@@ -63,12 +94,14 @@ class AppwriteClient {
     ): Result<AppwriteAuthResult> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
-            val createBody = JSONObject().apply {
-                put("userId", "unique()")
-                put("email", email.trim())
-                put("password", password)
-                put("name", name.trim())
-            }.toString().toRequestBody(jsonMedia)
+            val createBody = mapAdapter.toJson(
+                mapOf(
+                    "userId" to "unique()",
+                    "email" to email.trim(),
+                    "password" to password,
+                    "name" to name.trim()
+                )
+            ).toRequestBody(jsonMedia)
 
             val createReq = Request.Builder()
                 .url("$base/account")
@@ -79,8 +112,10 @@ class AppwriteClient {
             http.newCall(createReq).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val msg = runCatching { JSONObject(bodyStr).optString("message") }.getOrNull()
-                    throw IllegalStateException(msg?.ifBlank { null } ?: "Appwrite signup failed (${resp.code})")
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Appwrite signup failed (${resp.code})")
+                    )
                 }
             }
             loginWithEmail(endpoint, projectId, email, password).getOrThrow()
@@ -95,10 +130,12 @@ class AppwriteClient {
     ): Result<AppwriteAuthResult> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
-            val body = JSONObject().apply {
-                put("email", email.trim())
-                put("password", password)
-            }.toString().toRequestBody(jsonMedia)
+            val body = mapAdapter.toJson(
+                mapOf(
+                    "email" to email.trim(),
+                    "password" to password
+                )
+            ).toRequestBody(jsonMedia)
 
             val req = Request.Builder()
                 .url("$base/account/sessions/email")
@@ -113,14 +150,15 @@ class AppwriteClient {
             http.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val msg = runCatching { JSONObject(bodyStr).optString("message") }.getOrNull()
-                    throw IllegalStateException(msg?.ifBlank { null } ?: "Appwrite login failed (${resp.code})")
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Appwrite login failed (${resp.code})")
+                    )
                 }
-                val json = JSONObject(bodyStr)
-                sessionId = json.optString("\$id")
-                userId = json.optString("userId")
-                sessionSecret = json.optString("secret").ifBlank {
-                    // Fallback to Set-Cookie session cookie if secret field isn't returned
+                val map = parseMap(bodyStr)
+                sessionId = map["\$id"]?.toString().orEmpty()
+                userId = map["userId"]?.toString().orEmpty()
+                sessionSecret = map["secret"]?.toString().orEmpty().ifBlank {
                     resp.headers("Set-Cookie")
                         .firstOrNull { it.contains("a_session_") }
                         ?.substringAfter("=")
@@ -129,12 +167,11 @@ class AppwriteClient {
                 }
             }
 
-            // Fetch account profile using the session
             val profile = fetchCurrentAccount(endpoint, projectId, sessionSecret).getOrNull()
             AppwriteAuthResult(
-                userId = profile?.first ?: userId,
-                email = profile?.second ?: email.trim(),
-                name = profile?.third ?: email.substringBefore("@"),
+                userId = profile?.first?.ifBlank { null } ?: userId,
+                email = profile?.second?.ifBlank { null } ?: email.trim(),
+                name = profile?.third?.ifBlank { null } ?: email.substringBefore("@"),
                 sessionId = sessionId,
                 sessionSecret = sessionSecret
             )
@@ -158,10 +195,14 @@ class AppwriteClient {
             http.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException("Session verification failed (${resp.code})")
+                    throw AppwriteHttpException(resp.code, "Session verification failed (${resp.code})")
                 }
-                val json = JSONObject(bodyStr)
-                Triple(json.optString("\$id"), json.optString("email"), json.optString("name"))
+                val map = parseMap(bodyStr)
+                Triple(
+                    map["\$id"]?.toString().orEmpty(),
+                    map["email"]?.toString().orEmpty(),
+                    map["name"]?.toString().orEmpty()
+                )
             }
         }
     }
@@ -174,10 +215,12 @@ class AppwriteClient {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
-            val body = JSONObject().apply {
-                put("email", email.trim())
-                put("url", redirectUrl)
-            }.toString().toRequestBody(jsonMedia)
+            val body = mapAdapter.toJson(
+                mapOf(
+                    "email" to email.trim(),
+                    "url" to redirectUrl
+                )
+            ).toRequestBody(jsonMedia)
 
             val req = Request.Builder()
                 .url("$base/account/recovery")
@@ -188,8 +231,10 @@ class AppwriteClient {
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val bodyStr = resp.body?.string().orEmpty()
-                    val msg = runCatching { JSONObject(bodyStr).optString("message") }.getOrNull()
-                    throw IllegalStateException(msg?.ifBlank { null } ?: "Recovery request failed (${resp.code})")
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Recovery request failed (${resp.code})")
+                    )
                 }
             }
         }
@@ -211,23 +256,25 @@ class AppwriteClient {
 
             http.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) throw IllegalStateException("Unable to load sessions (${resp.code})")
-                val arr = JSONObject(bodyStr).optJSONArray("sessions") ?: JSONArray()
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val s = arr.getJSONObject(i)
-                        add(
-                            AppwriteSessionInfo(
-                                id = s.optString("\$id"),
-                                deviceName = s.optString("deviceName").ifBlank { s.optString("deviceModel", "Device") },
-                                osName = s.optString("osName"),
-                                clientName = s.optString("clientName"),
-                                ip = s.optString("ip"),
-                                current = s.optBoolean("current", false),
-                                expire = s.optString("expire")
-                            )
-                        )
-                    }
+                if (!resp.isSuccessful) {
+                    throw AppwriteHttpException(resp.code, "Unable to load sessions (${resp.code})")
+                }
+                val root = parseMap(bodyStr)
+                @Suppress("UNCHECKED_CAST")
+                val sessions = root["sessions"] as? List<Map<String, Any?>> ?: emptyList()
+                sessions.map { s ->
+                    val dName = s["deviceName"]?.toString()?.takeIf { it.isNotBlank() }
+                        ?: s["deviceModel"]?.toString()?.takeIf { it.isNotBlank() }
+                        ?: "Android Device"
+                    AppwriteSessionInfo(
+                        id = s["\$id"]?.toString().orEmpty(),
+                        deviceName = dName,
+                        osName = s["osName"]?.toString().orEmpty(),
+                        clientName = s["clientName"]?.toString().orEmpty(),
+                        ip = s["ip"]?.toString().orEmpty(),
+                        current = s["current"] as? Boolean ?: false,
+                        expire = s["expire"]?.toString().orEmpty()
+                    )
                 }
             }
         }
@@ -248,7 +295,9 @@ class AppwriteClient {
                 .delete()
                 .build()
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("Revoke session failed (${resp.code})")
+                if (!resp.isSuccessful) {
+                    throw AppwriteHttpException(resp.code, "Revoke session failed (${resp.code})")
+                }
             }
         }
     }
@@ -267,7 +316,9 @@ class AppwriteClient {
                 .delete()
                 .build()
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("Revoke all sessions failed (${resp.code})")
+                if (!resp.isSuccessful) {
+                    throw AppwriteHttpException(resp.code, "Revoke all sessions failed (${resp.code})")
+                }
             }
         }
     }
@@ -281,23 +332,46 @@ class AppwriteClient {
     ): Result<List<AppwriteDoc>> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
-            val req = Request.Builder()
-                .url("$base/databases/$databaseId/collections/$collectionId/documents")
-                .addHeader("X-Appwrite-Project", projectId)
-                .addHeader("X-Appwrite-Session", sessionSecret)
-                .get()
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) throw IllegalStateException("Sync fetch $collectionId failed (${resp.code})")
-                val arr = JSONObject(bodyStr).optJSONArray("documents") ?: JSONArray()
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val doc = arr.getJSONObject(i)
-                        add(AppwriteDoc(doc.optString("\$id"), doc, doc.optString("\$updatedAt")))
+            val allDocs = mutableListOf<AppwriteDoc>()
+            var offset = 0
+            val pageSize = 100
+
+            while (true) {
+                val limitQ = URLEncoder.encode("""{"method":"limit","values":[$pageSize]}""", "UTF-8")
+                val offsetQ = URLEncoder.encode("""{"method":"offset","values":[$offset]}""", "UTF-8")
+                val url = "$base/databases/$databaseId/collections/$collectionId/documents?queries[]=$limitQ&queries[]=$offsetQ"
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("X-Appwrite-Project", projectId)
+                    .addHeader("X-Appwrite-Session", sessionSecret)
+                    .get()
+                    .build()
+
+                var batchSize = 0
+                http.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw AppwriteHttpException(
+                            resp.code,
+                            extractErrorMessage(bodyStr, "Sync fetch $collectionId failed (${resp.code})")
+                        )
+                    }
+                    val root = parseMap(bodyStr)
+                    @Suppress("UNCHECKED_CAST")
+                    val docs = root["documents"] as? List<Map<String, Any?>> ?: emptyList()
+                    batchSize = docs.size
+                    docs.forEach { doc ->
+                        allDocs += AppwriteDoc(
+                            id = doc["\$id"]?.toString().orEmpty(),
+                            data = doc,
+                            updatedAt = doc["\$updatedAt"]?.toString().orEmpty()
+                        )
                     }
                 }
+                if (batchSize < pageSize) break
+                offset += pageSize
             }
+            allDocs
         }
     }
 
@@ -308,22 +382,21 @@ class AppwriteClient {
         collectionId: String,
         documentId: String,
         accountId: String,
-        data: JSONObject,
+        dataJson: String,
         sessionSecret: String
     ): Result<AppwriteDoc> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
-            val permissions = JSONArray().apply {
-                put("read(\"user:$accountId\")")
-                put("update(\"user:$accountId\")")
-                put("delete(\"user:$accountId\")")
-            }
-            val patchPayload = JSONObject().apply {
-                put("data", data)
-                put("permissions", permissions)
-            }.toString().toRequestBody(jsonMedia)
+            val dataMap = parseMap(dataJson)
+            val permissions = userPermissions(accountId)
 
-            // Try PATCH first (update existing), fallback to POST (create) on 404
+            val patchPayload = mapAdapter.toJson(
+                mapOf(
+                    "data" to dataMap,
+                    "permissions" to permissions
+                )
+            ).toRequestBody(jsonMedia)
+
             val patchReq = Request.Builder()
                 .url("$base/databases/$databaseId/collections/$collectionId/documents/$documentId")
                 .addHeader("X-Appwrite-Project", projectId)
@@ -334,19 +407,28 @@ class AppwriteClient {
             http.newCall(patchReq).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
-                    val json = JSONObject(bodyStr)
-                    return@runCatching AppwriteDoc(json.optString("\$id"), json, json.optString("\$updatedAt"))
+                    val map = parseMap(bodyStr)
+                    return@runCatching AppwriteDoc(
+                        id = map["\$id"]?.toString().orEmpty(),
+                        data = map,
+                        updatedAt = map["\$updatedAt"]?.toString().orEmpty()
+                    )
                 }
                 if (resp.code != 404) {
-                    throw IllegalStateException("Appwrite update failed (${resp.code}): $bodyStr")
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Appwrite update failed (${resp.code})")
+                    )
                 }
             }
 
-            val createPayload = JSONObject().apply {
-                put("documentId", documentId)
-                put("data", data)
-                put("permissions", permissions)
-            }.toString().toRequestBody(jsonMedia)
+            val createPayload = mapAdapter.toJson(
+                mapOf(
+                    "documentId" to documentId,
+                    "data" to dataMap,
+                    "permissions" to permissions
+                )
+            ).toRequestBody(jsonMedia)
 
             val postReq = Request.Builder()
                 .url("$base/databases/$databaseId/collections/$collectionId/documents")
@@ -358,11 +440,197 @@ class AppwriteClient {
             http.newCall(postReq).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw IllegalStateException("Appwrite create failed (${resp.code}): $bodyStr")
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Appwrite create failed (${resp.code})")
+                    )
                 }
-                val json = JSONObject(bodyStr)
-                AppwriteDoc(json.optString("\$id"), json, json.optString("\$updatedAt"))
+                val map = parseMap(bodyStr)
+                AppwriteDoc(
+                    id = map["\$id"]?.toString().orEmpty(),
+                    data = map,
+                    updatedAt = map["\$updatedAt"]?.toString().orEmpty()
+                )
             }
         }
+    }
+
+    suspend fun deleteDocument(
+        endpoint: String,
+        projectId: String,
+        databaseId: String,
+        collectionId: String,
+        documentId: String,
+        sessionSecret: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = cleanEndpoint(endpoint)
+            val req = Request.Builder()
+                .url("$base/databases/$databaseId/collections/$collectionId/documents/$documentId")
+                .addHeader("X-Appwrite-Project", projectId)
+                .addHeader("X-Appwrite-Session", sessionSecret)
+                .delete()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 404) {
+                    throw AppwriteHttpException(resp.code, "Appwrite delete failed (${resp.code})")
+                }
+            }
+        }
+    }
+
+    // ==================== APPWRITE STORAGE (EXCEL BACKUPS) ====================
+
+    suspend fun uploadStorageFile(
+        endpoint: String,
+        projectId: String,
+        bucketId: String,
+        fileId: String = "unique()",
+        fileName: String,
+        bytes: ByteArray,
+        accountId: String,
+        sessionSecret: String,
+        mimeType: String = XLSX_MIME
+    ): Result<AppwriteStorageFile> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = cleanEndpoint(endpoint)
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("fileId", fileId)
+                .addFormDataPart("file", fileName, bytes.toRequestBody(mimeType.toMediaType()))
+                .apply {
+                    userPermissions(accountId).forEach { perm ->
+                        addFormDataPart("permissions[]", perm)
+                    }
+                }
+                .build()
+
+            val req = Request.Builder()
+                .url("$base/storage/buckets/$bucketId/files")
+                .addHeader("X-Appwrite-Project", projectId)
+                .addHeader("X-Appwrite-Session", sessionSecret)
+                .post(multipart)
+                .build()
+
+            http.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Appwrite storage upload failed (${resp.code})")
+                    )
+                }
+                parseStorageFile(parseMap(bodyStr), bucketId)
+            }
+        }
+    }
+
+    suspend fun listStorageFiles(
+        endpoint: String,
+        projectId: String,
+        bucketId: String,
+        sessionSecret: String
+    ): Result<List<AppwriteStorageFile>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = cleanEndpoint(endpoint)
+            val files = mutableListOf<AppwriteStorageFile>()
+            var offset = 0
+            val pageSize = 100
+
+            while (true) {
+                val limitQ = URLEncoder.encode("""{"method":"limit","values":[$pageSize]}""", "UTF-8")
+                val offsetQ = URLEncoder.encode("""{"method":"offset","values":[$offset]}""", "UTF-8")
+                val req = Request.Builder()
+                    .url("$base/storage/buckets/$bucketId/files?queries[]=$limitQ&queries[]=$offsetQ")
+                    .addHeader("X-Appwrite-Project", projectId)
+                    .addHeader("X-Appwrite-Session", sessionSecret)
+                    .get()
+                    .build()
+
+                var batchSize = 0
+                http.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw AppwriteHttpException(
+                            resp.code,
+                            extractErrorMessage(bodyStr, "Failed to list Appwrite Storage backups (${resp.code})")
+                        )
+                    }
+                    val root = parseMap(bodyStr)
+                    @Suppress("UNCHECKED_CAST")
+                    val list = root["files"] as? List<Map<String, Any?>> ?: emptyList()
+                    batchSize = list.size
+                    list.forEach { f -> files += parseStorageFile(f, bucketId) }
+                }
+                if (batchSize < pageSize) break
+                offset += pageSize
+            }
+            files.sortedByDescending { it.updatedAt.ifBlank { it.createdAt } }
+        }
+    }
+
+    suspend fun downloadStorageFile(
+        endpoint: String,
+        projectId: String,
+        bucketId: String,
+        fileId: String,
+        sessionSecret: String
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = cleanEndpoint(endpoint)
+            val req = Request.Builder()
+                .url("$base/storage/buckets/$bucketId/files/$fileId/download")
+                .addHeader("X-Appwrite-Project", projectId)
+                .addHeader("X-Appwrite-Session", sessionSecret)
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val bodyStr = resp.body?.string().orEmpty()
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Download failed (${resp.code})")
+                    )
+                }
+                resp.body?.bytes() ?: ByteArray(0)
+            }
+        }
+    }
+
+    private fun parseStorageFile(map: Map<String, Any?>, defaultBucketId: String): AppwriteStorageFile {
+        val sizeVal = when (val raw = map["sizeOriginal"]) {
+            is Number -> raw.toLong()
+            is String -> raw.toLongOrNull() ?: 0L
+            else -> 0L
+        }
+        return AppwriteStorageFile(
+            id = map["\$id"]?.toString().orEmpty(),
+            bucketId = map["bucketId"]?.toString().orEmpty().ifBlank { defaultBucketId },
+            name = map["name"]?.toString().orEmpty(),
+            signature = map["signature"]?.toString().orEmpty(),
+            mimeType = map["mimeType"]?.toString().orEmpty(),
+            sizeOriginal = sizeVal,
+            createdAt = map["\$createdAt"]?.toString().orEmpty(),
+            updatedAt = map["\$updatedAt"]?.toString().orEmpty()
+        )
+    }
+
+    companion object {
+        const val XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        const val PDF_MIME = "application/pdf"
+        const val APPWRITE_EXCEL_ROOT = "MG-TRAVELS-EXCEL"
+
+        private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+        val mapAdapter = moshi.adapter<Map<String, Any?>>(mapType)
+
+        fun userPermissions(accountId: String): List<String> = listOf(
+            "read(\"user:$accountId\")",
+            "update(\"user:$accountId\")",
+            "delete(\"user:$accountId\")"
+        )
+
+        fun isAuthFailure(err: Throwable?): Boolean =
+            err is AppwriteHttpException && (err.statusCode == 401 || err.statusCode == 403)
     }
 }

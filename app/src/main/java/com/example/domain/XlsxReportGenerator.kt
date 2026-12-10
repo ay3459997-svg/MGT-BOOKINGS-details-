@@ -3,10 +3,16 @@ package com.example.domain
 import android.content.Context
 import com.example.core.DateTimeUtils
 import com.example.data.local.BookingEntity
+import org.w3c.dom.Element
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import javax.xml.parsers.DocumentBuilderFactory
 
 data class GeneratedExcelReport(
     val file: File,
@@ -20,14 +26,14 @@ data class GeneratedExcelReport(
 )
 
 /**
- * Generates genuine Excel-compatible OOXML (.xlsx) workbooks with:
+ * Generates and parses genuine Excel-compatible OOXML (.xlsx) workbooks with:
  * - MG TRAVELS title & summary branding rows
  * - Bold column headers (all 27 mandatory columns)
  * - Auto-filter enabled across columns A..AA
- * - Explicit column widths
- * - INR ₹ currency formatting
+ * - Explicit column widths & INR ₹ currency formatting
  * - Live Excel SUM / COUNTA formulas for Total Bookings, Total Revenue, Received, Pending
- * - Highlighted payment & booking status cell fills
+ * - Supports DAILY, WEEKLY, MONTHLY, YEARLY, CUSTOM_RANGE, INCOME, PENDING_PAYMENT, ANALYTICS, DAILY_BACKUP
+ * - Supports lossless `.xlsx` parsing for Restore from Phone or Appwrite Cloud Storage
  */
 object XlsxReportGenerator {
 
@@ -65,29 +71,28 @@ object XlsxReportGenerator {
         bookings: List<BookingEntity>
     ): GeneratedExcelReport {
         reportsDir.mkdirs()
+        val safeKey = periodKey.replace("/", "-").replace(" ", "_")
         val fileName = when (periodType) {
-            "DAILY" -> "MG_TRAVELS_${periodKey}.xlsx"
-            "WEEKLY" -> "MG_TRAVELS_WEEK_${periodKey}.xlsx"
-            "MONTHLY" -> "MG_TRAVELS_MONTH_${periodKey}.xlsx"
-            else -> "MG_TRAVELS_YEAR_${periodKey}.xlsx"
+            "DAILY_BACKUP" -> "$safeKey.xlsx"
+            "DAILY" -> "MG_TRAVELS_${safeKey}.xlsx"
+            "WEEKLY" -> "MG_TRAVELS_WEEK_${safeKey}.xlsx"
+            "MONTHLY" -> "MG_TRAVELS_MONTH_${safeKey}.xlsx"
+            "YEARLY" -> "MG_TRAVELS_YEAR_${safeKey}.xlsx"
+            "CUSTOM_RANGE" -> "MG_TRAVELS_RANGE_${safeKey}.xlsx"
+            "INCOME" -> "MG_TRAVELS_INCOME_${safeKey}.xlsx"
+            "PENDING_PAYMENT" -> "MG_TRAVELS_PENDING_${safeKey}.xlsx"
+            "ANALYTICS" -> "MG_TRAVELS_ANALYTICS_${safeKey}.xlsx"
+            else -> "MG_TRAVELS_${safeKey}.xlsx"
         }
         val outFile = File(reportsDir, fileName)
-
-        val sorted = bookings.sortedBy { it.bookingCode }
-        val totalRevenue = sorted.sumOf { it.totalAmount }
+        val sorted = bookings.sortedWith(compareBy<BookingEntity> { it.bookingCode }.thenBy { it.id })
+        val activeForSummary = sorted.filter { it.bookingStatus != "Cancelled" }
+        val totalRevenue = activeForSummary.sumOf { it.totalAmount }
         val totalReceived = sorted.sumOf { it.advancePayment }
-        val totalPending = sorted.sumOf { it.remainingAmount }
+        val totalPending = activeForSummary.sumOf { it.remainingAmount }
 
-        val sheetXml = buildSheetXml(periodType, periodKey, sorted)
-
-        ZipOutputStream(FileOutputStream(outFile)).use { zip ->
-            writeEntry(zip, "[Content_Types].xml", CONTENT_TYPES_XML)
-            writeEntry(zip, "_rels/.rels", ROOT_RELS_XML)
-            writeEntry(zip, "xl/workbook.xml", WORKBOOK_XML)
-            writeEntry(zip, "xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML)
-            writeEntry(zip, "xl/styles.xml", STYLES_XML)
-            writeEntry(zip, "xl/worksheets/sheet1.xml", sheetXml)
-        }
+        val bytes = generateXlsxBytes(periodType, periodKey, sorted)
+        FileOutputStream(outFile).use { it.write(bytes) }
 
         return GeneratedExcelReport(
             file = outFile,
@@ -101,8 +106,135 @@ object XlsxReportGenerator {
         )
     }
 
+    fun generateXlsxBytes(
+        periodType: String,
+        periodKey: String,
+        bookings: List<BookingEntity>
+    ): ByteArray {
+        val sorted = bookings.sortedWith(compareBy<BookingEntity> { it.bookingCode }.thenBy { it.id })
+        val sheetXml = buildSheetXml(periodType, periodKey, sorted)
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zip ->
+            writeEntry(zip, "[Content_Types].xml", CONTENT_TYPES_XML)
+            writeEntry(zip, "_rels/.rels", ROOT_RELS_XML)
+            writeEntry(zip, "xl/workbook.xml", WORKBOOK_XML)
+            writeEntry(zip, "xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML)
+            writeEntry(zip, "xl/styles.xml", STYLES_XML)
+            writeEntry(zip, "xl/worksheets/sheet1.xml", sheetXml)
+        }
+        return baos.toByteArray()
+    }
+
+    /**
+     * Restores BookingEntity rows from a generated MG TRAVELS `.xlsx` file.
+     */
+    fun parseBookingsFromXlsx(bytes: ByteArray, accountId: String): Result<List<BookingEntity>> = runCatching {
+        var sheetXml: String? = null
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == "xl/worksheets/sheet1.xml" || entry.name.endsWith("sheet1.xml")) {
+                    sheetXml = zis.readBytes().toString(Charsets.UTF_8)
+                    break
+                }
+                entry = zis.nextEntry
+            }
+        }
+        val xml = sheetXml ?: throw IllegalArgumentException("Invalid Excel backup: missing sheet1.xml")
+        val doc = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = false
+        }.newDocumentBuilder().parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+
+        val rows = doc.getElementsByTagName("row")
+        val restored = mutableListOf<BookingEntity>()
+        val now = System.currentTimeMillis()
+
+        for (i in 0 until rows.length) {
+            val rowEl = rows.item(i) as? Element ?: continue
+            val rowIdx = rowEl.getAttribute("r").toIntOrNull() ?: continue
+            if (rowIdx < 5) continue // Rows 1..4 are title/subtitle/header
+
+            val cells = rowEl.getElementsByTagName("c")
+            val byCol = mutableMapOf<String, String>()
+            for (cIdx in 0 until cells.length) {
+                val cEl = cells.item(cIdx) as? Element ?: continue
+                val ref = cEl.getAttribute("r")
+                val colKey = ref.takeWhile { it.isLetter() }
+                if (colKey.isBlank()) continue
+                val value = extractCellText(cEl)
+                byCol[colKey] = value
+            }
+
+            val bookingCode = byCol["A"]?.trim().orEmpty()
+            if (bookingCode.isBlank() || bookingCode == "TOTALS") continue
+
+            val customerName = byCol["C"]?.trim().orEmpty()
+            val customerMobile = byCol["D"]?.trim().orEmpty()
+            if (customerName.isBlank() && customerMobile.isBlank()) continue
+
+            val totalAmt = byCol["W"]?.toDoubleOrNull() ?: 0.0
+            val advanceAmt = byCol["X"]?.toDoubleOrNull() ?: 0.0
+            val remainingAmt = byCol["Y"]?.toDoubleOrNull() ?: (totalAmt - advanceAmt).coerceAtLeast(0.0)
+            val vehicleName = byCol["J"]?.trim().orEmpty().let { if (it == "-") "" else it }
+            val vehicleNum = byCol["K"]?.trim().orEmpty().let { if (it == "-") "" else it }
+            val driverName = byCol["L"]?.trim().orEmpty().let { if (it == "-") "" else it }
+            val driverPhone = byCol["M"]?.trim().orEmpty().let { if (it == "-") "" else it }
+
+            restored += BookingEntity(
+                id = "BKID-RST-${bookingCode}-${UUID.nameUUIDFromBytes("$accountId:$bookingCode".toByteArray()).toString().take(8)}",
+                accountId = accountId,
+                bookingCode = bookingCode,
+                bookingDate = byCol["B"]?.trim().orEmpty().ifBlank { DateTimeUtils.todayDateString() },
+                customerName = customerName,
+                customerMobile = customerMobile,
+                customerWhatsApp = customerMobile,
+                pickupAddress = byCol["E"]?.trim().orEmpty(),
+                destinationAddress = byCol["F"]?.trim().orEmpty(),
+                journeyDate = byCol["G"]?.trim().orEmpty().ifBlank { DateTimeUtils.todayDateString() },
+                pickupTime = byCol["H"]?.trim().orEmpty().ifBlank { "09:00 AM" },
+                tripType = byCol["I"]?.trim().orEmpty().ifBlank { "One-way" },
+                vehicleName = vehicleName,
+                vehicleNumber = vehicleNum,
+                driverName = driverName,
+                driverPhone = driverPhone,
+                totalKilometres = byCol["N"]?.toDoubleOrNull() ?: 0.0,
+                perKmRate = byCol["O"]?.toDoubleOrNull() ?: 0.0,
+                baseCharges = byCol["P"]?.toDoubleOrNull() ?: 0.0,
+                tollCharges = byCol["Q"]?.toDoubleOrNull() ?: 0.0,
+                driverCharges = byCol["R"]?.toDoubleOrNull() ?: 0.0,
+                nightCharges = byCol["S"]?.toDoubleOrNull() ?: 0.0,
+                parkingCharges = byCol["T"]?.toDoubleOrNull() ?: 0.0,
+                extraCharges = byCol["U"]?.toDoubleOrNull() ?: 0.0,
+                discount = byCol["V"]?.toDoubleOrNull() ?: 0.0,
+                totalAmount = totalAmt,
+                advancePayment = advanceAmt,
+                remainingAmount = remainingAmt,
+                paymentStatus = byCol["Z"]?.trim().orEmpty().ifBlank { "Pending" },
+                bookingStatus = byCol["AA"]?.trim().orEmpty().ifBlank { "Confirmed" },
+                createdAt = now,
+                updatedAt = now,
+                version = 1,
+                syncStatus = "PENDING_UPLOAD"
+            )
+        }
+        restored
+    }
+
+    private fun extractCellText(cEl: Element): String {
+        val tNodes = cEl.getElementsByTagName("t")
+        if (tNodes.length > 0) {
+            return tNodes.item(0).textContent ?: ""
+        }
+        val vNodes = cEl.getElementsByTagName("v")
+        if (vNodes.length > 0) {
+            return vNodes.item(0).textContent ?: ""
+        }
+        return ""
+    }
+
     private fun writeEntry(zip: ZipOutputStream, name: String, content: String) {
-        zip.putNextEntry(ZipEntry(name))
+        val entry = ZipEntry(name).apply { time = 0L }
+        zip.putNextEntry(entry)
         zip.write(content.toByteArray(Charsets.UTF_8))
         zip.closeEntry()
     }
@@ -155,17 +287,20 @@ object XlsxReportGenerator {
         sb.append("""</cols>""")
         sb.append("""<sheetData>""")
 
-        // Row 1: Brand Title
         sb.append("""<row r="1" ht="28" customHeight="1">""")
         sb.append(strCell("A1", "MG TRAVELS — $periodType BOOKING REPORT ($periodKey)", 1))
         sb.append("""</row>""")
 
-        // Row 2: Generated timestamp
+        val latestUpdated = bookings.maxOfOrNull { it.updatedAt } ?: 0L
+        val subtitle = if (latestUpdated > 0L) {
+            "Period: $periodKey | Last Updated: ${DateTimeUtils.formatDateTime12(latestUpdated)} | Currency: INR (₹)"
+        } else {
+            "Period: $periodKey | Currency: INR (₹)"
+        }
         sb.append("""<row r="2" ht="20" customHeight="1">""")
-        sb.append(strCell("A2", "Generated: ${DateTimeUtils.todayDateString()} ${DateTimeUtils.currentTime12String()} | Currency: INR (₹)", 2))
+        sb.append(strCell("A2", subtitle, 2))
         sb.append("""</row>""")
 
-        // Row 4: Bold Header Row
         val headerRow = 4
         sb.append("""<row r="$headerRow" ht="24" customHeight="1">""")
         COLUMNS.forEachIndexed { idx, title ->
@@ -221,7 +356,6 @@ object XlsxReportGenerator {
             sb.append("""</row>""")
         }
 
-        // Totals Row with Live Excel Formulas
         val totalsRow = if (bookings.isEmpty()) firstDataRow + 1 else lastDataRow + 2
         sb.append("""<row r="$totalsRow" ht="24" customHeight="1">""")
         sb.append(strCell("A$totalsRow", "TOTALS", 9))

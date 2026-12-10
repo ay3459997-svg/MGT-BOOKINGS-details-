@@ -140,8 +140,10 @@ object KeystoreCryptoManager {
         String(cipher.doFinal(encrypted), Charsets.UTF_8)
     }.getOrNull()
 
-    fun sha256Hex(content: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
     }
+
+    fun sha256Hex(content: String): String = sha256Hex(content.toByteArray(Charsets.UTF_8))
 }

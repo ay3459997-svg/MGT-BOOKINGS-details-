@@ -311,10 +311,10 @@ fun DashboardScreen(
                 Triple(bi(lang, "Add Driver", "ड्राइवर जोड़ें"), Icons.Default.PersonAdd, Triple(Color(0xFF7C3AED), SoftPurpleBg, "drivers")),
                 Triple(bi(lang, "Add Vehicle", "वाहन जोड़ें"), Icons.Default.DirectionsCarFilled, Triple(WarmGold, SoftAmberBg, "vehicles")),
                 Triple(bi(lang, "Excel Reports", "Excel रिपोर्ट"), Icons.Default.TableChart, Triple(WhatsAppGreen, SoftEmeraldBg, "excel_reports")),
-                Triple(bi(lang, "Receipt PDF", "PDF रसीद"), Icons.Default.ReceiptLong, Triple(StatusCancelled, SoftRoseBg, "bookings")),
-                Triple(bi(lang, "Open Maps", "मैप्स खोलें"), Icons.Default.Map, Triple(RoyalCobalt, SoftBlueBg, "maps")),
-                Triple(bi(lang, "Ask AKKU", "AKKU से पूछें"), Icons.Default.AutoAwesome, Triple(Color(0xFF7C3AED), SoftPurpleBg, "akku")),
-                Triple(bi(lang, "Drive Backup", "Drive बैकअप"), Icons.Default.CloudUpload, Triple(WhatsAppGreen, SoftEmeraldBg, "drive_backup"))
+                Triple(bi(lang, "Analytics", "विश्लेषण"), Icons.Default.Analytics, Triple(RoyalCobalt, SoftBlueBg, "analytics")),
+                Triple(bi(lang, "Open Maps", "मैप्स खोलें"), Icons.Default.Map, Triple(OceanTeal, SoftTealBg, "maps")),
+                Triple(bi(lang, "Dual Backups", "दोहरा बैकअप"), Icons.Default.CloudUpload, Triple(WhatsAppGreen, SoftEmeraldBg, "backup_center")),
+                Triple(bi(lang, "Reminders", "अनुस्मारक"), Icons.Default.Notifications, Triple(StatusCancelled, SoftRoseBg, "notifications"))
             )
             val cols = if (isWideScreen) 5 else 3
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -339,7 +339,7 @@ fun DashboardScreen(
             }
         }
 
-        // Cloud Sync & Google Drive Backup Live Status Cards
+        // Cloud Sync & Dual Backup Live Status Cards
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -353,7 +353,7 @@ fun DashboardScreen(
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Default.CloudSync, contentDescription = null, tint = RoyalCobalt, modifier = Modifier.size(18.dp))
-                            Text(bi(lang, "Cloud Sync", "क्लाउड सिंक"), style = MaterialTheme.typography.titleSmall)
+                            Text(bi(lang, "Appwrite Sync", "Appwrite सिंक"), style = MaterialTheme.typography.titleSmall)
                         }
                         Text(syncState, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
@@ -364,24 +364,23 @@ fun DashboardScreen(
                     }
                 }
                 ElevatedCard(
-                    onClick = { onNavigate("drive_backup") },
+                    onClick = { onNavigate("backup_center") },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Default.AddToDrive, contentDescription = null, tint = WhatsAppGreen, modifier = Modifier.size(18.dp))
-                            Text(bi(lang, "Drive Backup", "Drive बैकअप"), style = MaterialTheme.typography.titleSmall)
+                            Icon(Icons.Default.Backup, contentDescription = null, tint = WhatsAppGreen, modifier = Modifier.size(18.dp))
+                            Text(bi(lang, "Dual Backup", "दोहरा बैकअप"), style = MaterialTheme.typography.titleSmall)
                         }
                         Text(
-                            if (prefs.driveConnectedEmail.isBlank()) bi(lang, "Not Connected", "कनेक्ट नहीं")
-                            else prefs.driveConnectedEmail,
+                            "Phone: ${prefs.localBackupStatus} • Cloud: ${prefs.cloudBackupStatus}",
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            "${bi(lang, "Last", "अंतिम")}: ${DateTimeUtils.formatDateTime12(prefs.lastBackupTimeMillis)}",
+                            "${bi(lang, "Cloud Last", "क्लाउड अंतिम")}: ${DateTimeUtils.formatDateTime12(prefs.lastCloudBackupTimeMillis)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

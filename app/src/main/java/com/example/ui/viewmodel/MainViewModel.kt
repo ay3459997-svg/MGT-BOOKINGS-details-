@@ -3,7 +3,6 @@ package com.example.ui.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
-import android.speech.tts.TextToSpeech
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,19 +11,17 @@ import com.example.core.AppLanguage
 import com.example.core.AppPreferencesState
 import com.example.core.DateTimeUtils
 import com.example.data.local.*
-import com.example.data.remote.DriveFileItem
+import com.example.data.remote.AppwriteStorageFile
 import com.example.data.remote.GeoSearchResult
 import com.example.data.remote.RoadRouteResult
 import com.example.data.remote.RoutePoint
-import com.example.data.repository.BackupPreview
 import com.example.data.repository.SyncConflict
+import com.example.data.repository.XlsxRestorePreview
 import com.example.domain.*
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.io.File
-import java.util.Locale
-import java.util.UUID
 
 sealed class UiEvent {
     data class ShowMessage(val message: String, val isError: Boolean = false) : UiEvent()
@@ -37,7 +34,6 @@ sealed class UiEvent {
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as MgTravelsApp
     private val repo = app.repository
-    private val akku = app.akkuEngine
 
     val prefsState: StateFlow<AppPreferencesState> = repo.prefsFlow.stateIn(
         viewModelScope,
@@ -79,6 +75,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (acc.isBlank()) flowOf(emptyList()) else repo.observeReports(acc)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val cloudBackupQueue: StateFlow<List<BackupQueueEntity>> = accountIdFlow.flatMapLatest { acc ->
+        if (acc.isBlank()) flowOf(emptyList()) else repo.observeCloudBackupQueue(acc)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val whatsAppHistory: StateFlow<List<WhatsAppMessageHistoryEntity>> = accountIdFlow.flatMapLatest { acc ->
         if (acc.isBlank()) flowOf(emptyList()) else repo.observeWhatsAppHistory(acc)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -105,52 +105,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val syncState: StateFlow<String> = repo.syncState
     val conflicts: StateFlow<List<SyncConflict>> = repo.conflicts
-    val driveProgress: StateFlow<Float?> = repo.driveProgress
+    val backupBusy: StateFlow<Boolean> = repo.backupBusy
 
     private val _authBusy = MutableStateFlow(false)
     val authBusy: StateFlow<Boolean> = _authBusy.asStateFlow()
 
-    private val _driveBackups = MutableStateFlow<List<DriveFileItem>>(emptyList())
-    val driveBackups: StateFlow<List<DriveFileItem>> = _driveBackups.asStateFlow()
+    private val _appwriteStorageBackups = MutableStateFlow<List<AppwriteStorageFile>>(emptyList())
+    val appwriteStorageBackups: StateFlow<List<AppwriteStorageFile>> = _appwriteStorageBackups.asStateFlow()
 
-    private val _backupPreview = MutableStateFlow<BackupPreview?>(null)
-    val backupPreview: StateFlow<BackupPreview?> = _backupPreview.asStateFlow()
+    private val _localPhoneBackups = MutableStateFlow<List<LocalBackupFileItem>>(emptyList())
+    val localPhoneBackups: StateFlow<List<LocalBackupFileItem>> = _localPhoneBackups.asStateFlow()
 
-    private val _akkuMessages = MutableStateFlow<List<AkkuChatMessage>>(emptyList())
-    val akkuMessages: StateFlow<List<AkkuChatMessage>> = _akkuMessages.asStateFlow()
-
-    private val _akkuLoading = MutableStateFlow(false)
-    val akkuLoading: StateFlow<Boolean> = _akkuLoading.asStateFlow()
-
-    private val _akkuVoiceReplyEnabled = MutableStateFlow(false)
-    val akkuVoiceReplyEnabled: StateFlow<Boolean> = _akkuVoiceReplyEnabled.asStateFlow()
+    private val _xlsxRestorePreview = MutableStateFlow<XlsxRestorePreview?>(null)
+    val xlsxRestorePreview: StateFlow<XlsxRestorePreview?> = _xlsxRestorePreview.asStateFlow()
 
     private val _uiEvents = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val uiEvents: SharedFlow<UiEvent> = _uiEvents.asSharedFlow()
 
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-
     init {
-        tts = TextToSpeech(application) { status ->
-            ttsReady = (status == TextToSpeech.SUCCESS)
-        }
-        // Trigger startup sync & reminder scan if already logged in
         viewModelScope.launch {
             prefsState.filter { it.isLoggedIn && it.accountId.isNotBlank() }.first().let { st ->
                 ReminderAndSyncWorker.scanAndGenerateReminders(
-                    application, app.database, st.accountId, st.expiryReminderDays, st.dailySummaryNotifications
+                    context = application,
+                    db = app.database,
+                    accountId = st.accountId,
+                    reminderHoursBefore = st.reminderHoursBefore,
+                    expiryThresholdDays = st.expiryReminderDays,
+                    includeSummary = st.dailySummaryNotifications
                 )
                 if (st.appwriteProjectId.isNotBlank() && repo.isNetworkAvailable()) {
                     repo.syncAll()
+                    if (st.autoCloudBackup && app.database.backupQueueDao().getPendingOnce(st.accountId).isNotEmpty()) {
+                        repo.retryCloudBackups(st.accountId)
+                    }
                 }
+                refreshAllBackupLists()
             }
         }
-    }
-
-    override fun onCleared() {
-        tts?.shutdown()
-        super.onCleared()
     }
 
     fun currentLanguage(): AppLanguage =
@@ -164,7 +155,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = repo.login(identifier, password)
             _authBusy.value = false
             res.fold(
-                onSuccess = { msg -> _uiEvents.emit(UiEvent.ShowMessage(msg)) },
+                onSuccess = { msg ->
+                    refreshAllBackupLists()
+                    _uiEvents.emit(UiEvent.ShowMessage(msg))
+                },
                 onFailure = { err -> _uiEvents.emit(UiEvent.ShowMessage(err.message ?: "Login failed", true)) }
             )
         }
@@ -176,7 +170,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = repo.signUp(username, email, password, displayName)
             _authBusy.value = false
             res.fold(
-                onSuccess = { msg -> _uiEvents.emit(UiEvent.ShowMessage(msg)) },
+                onSuccess = { msg ->
+                    refreshAllBackupLists()
+                    _uiEvents.emit(UiEvent.ShowMessage(msg))
+                },
                 onFailure = { err -> _uiEvents.emit(UiEvent.ShowMessage(err.message ?: "Signup failed", true)) }
             )
         }
@@ -194,9 +191,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveAppwriteConfig(endpoint: String, projectId: String, databaseId: String) {
+    fun saveAppwriteConfig(
+        endpoint: String,
+        projectId: String,
+        databaseId: String,
+        bucketId: String = "mg_travels_excel_backups"
+    ) {
         viewModelScope.launch {
-            repo.prefs.saveAppwriteConfig(endpoint, projectId, databaseId)
+            repo.prefs.saveAppwriteConfig(endpoint, projectId, databaseId, bucketId)
             _uiEvents.emit(UiEvent.ShowMessage("Appwrite configuration saved"))
         }
     }
@@ -204,7 +206,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun logoutCurrentDevice() {
         viewModelScope.launch {
             repo.logoutCurrentDevice()
-            _akkuMessages.value = emptyList()
+            _appwriteStorageBackups.value = emptyList()
             _uiEvents.emit(UiEvent.ShowMessage("Logged out on this device"))
         }
     }
@@ -248,7 +250,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveBooking(booking: BookingEntity, statusNote: String = "", onDone: (BookingEntity) -> Unit = {}) {
         viewModelScope.launch {
             val saved = repo.saveBooking(booking.copy(accountId = prefsState.value.accountId), statusNote)
-            _uiEvents.emit(UiEvent.ShowMessage("Booking ${saved.bookingCode} saved & reports updated"))
+            refreshAllBackupLists()
+            val st = repo.prefsFlow.first()
+            _uiEvents.emit(
+                UiEvent.ShowMessage(
+                    "Booking ${saved.bookingCode} saved • Local: ${st.localBackupStatus} • Cloud: ${st.cloudBackupStatus}"
+                )
+            )
             onDone(saved)
         }
     }
@@ -256,20 +264,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateBookingStatus(bookingId: String, newStatus: String, note: String = "") {
         viewModelScope.launch {
             repo.updateBookingStatus(bookingId, newStatus, note)
-            _uiEvents.emit(UiEvent.ShowMessage("Status updated to $newStatus"))
+            refreshAllBackupLists()
+            _uiEvents.emit(UiEvent.ShowMessage("Status updated to $newStatus & dual backups triggered"))
         }
     }
 
     fun deleteBooking(bookingId: String) {
         viewModelScope.launch {
             repo.deleteBooking(bookingId)
-            _uiEvents.emit(UiEvent.ShowMessage("Booking deleted"))
+            refreshAllBackupLists()
+            _uiEvents.emit(UiEvent.ShowMessage("Booking deleted & synced"))
         }
     }
 
     fun addPayment(bookingId: String, amount: Double, type: String, method: String, notes: String) {
         viewModelScope.launch {
             repo.addPayment(prefsState.value.accountId, bookingId, amount, type, method, notes)
+            refreshAllBackupLists()
             _uiEvents.emit(UiEvent.ShowMessage("Recorded ${DateTimeUtils.formatInr(amount)} ($method)"))
         }
     }
@@ -302,7 +313,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ==================== WHATSAPP, PDF, EXCEL ====================
+    // ==================== WHATSAPP, PDF, EXCEL REPORTS ====================
 
     fun sendWhatsAppToCustomer(booking: BookingEntity, type: String) {
         val lang = currentLanguage()
@@ -334,11 +345,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun generateAndPreviewReceipt(booking: BookingEntity, uploadToDrive: Boolean = true) {
+    fun generateAndPreviewReceipt(booking: BookingEntity, uploadToAppwrite: Boolean = true) {
         viewModelScope.launch {
-            val (file, driveId) = repo.generateAndUploadReceipt(booking, uploadToDrive)
-            if (driveId != null) {
-                _uiEvents.emit(UiEvent.ShowMessage("PDF receipt generated & uploaded to Google Drive"))
+            val (file, remoteId) = repo.generateAndUploadReceipt(booking, uploadToAppwrite)
+            if (remoteId != null) {
+                _uiEvents.emit(UiEvent.ShowMessage("PDF receipt ready & uploaded to Appwrite Storage"))
             } else {
                 _uiEvents.emit(UiEvent.ShowMessage("PDF receipt ready: ${file.name}"))
             }
@@ -355,10 +366,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun getFileProviderUri(file: File): Uri =
         FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
 
-    fun generateExcelReport(periodType: String, periodKey: String, uploadToDrive: Boolean = true) {
+    fun generateExcelReport(
+        periodType: String,
+        periodKey: String,
+        customStartDate: String = "",
+        customEndDate: String = "",
+        saveToPhone: Boolean = true,
+        uploadToAppwrite: Boolean = true
+    ) {
         viewModelScope.launch {
-            val rep = repo.generateReportForPeriod(prefsState.value.accountId, periodType, periodKey, uploadToDrive)
+            val rep = repo.generateReportForPeriod(
+                accountId = prefsState.value.accountId,
+                periodType = periodType,
+                periodKey = periodKey,
+                customStartDate = customStartDate,
+                customEndDate = customEndDate,
+                saveToPhoneDocuments = saveToPhone,
+                uploadToAppwrite = uploadToAppwrite
+            )
+            refreshAllBackupLists()
             _uiEvents.emit(UiEvent.ShowMessage("Generated ${rep.fileName} (${rep.bookingCount} bookings)"))
+        }
+    }
+
+    fun exportAnalyticsExcel(
+        preset: AnalyticsDatePreset,
+        customStart: String,
+        customEnd: String
+    ) {
+        val acc = prefsState.value.accountId
+        if (acc.isBlank()) return
+        viewModelScope.launch {
+            val today = DateTimeUtils.todayDateString()
+            val (startD, endD) = AnalyticsEngine.dateBoundsForPreset(preset, customStart, customEnd)
+            val rep = if (startD != null && endD != null) {
+                repo.generateReportForPeriod(
+                    accountId = acc,
+                    periodType = "CUSTOM_RANGE",
+                    periodKey = preset.name,
+                    customStartDate = DateTimeUtils.formatDate(startD.time),
+                    customEndDate = DateTimeUtils.formatDate(endD.time),
+                    saveToPhoneDocuments = true,
+                    uploadToAppwrite = true
+                )
+            } else {
+                repo.generateReportForPeriod(
+                    accountId = acc,
+                    periodType = "ANALYTICS",
+                    periodKey = today,
+                    saveToPhoneDocuments = true,
+                    uploadToAppwrite = true
+                )
+            }
+            refreshAllBackupLists()
+            _uiEvents.emit(UiEvent.ShowMessage("Analytics Excel saved to Phone & Appwrite (${rep.fileName})"))
         }
     }
 
@@ -373,7 +434,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun calculateRoadRoute(waypoints: List<RoutePoint>): Result<RoadRouteResult> =
         repo.osm.calculateRoadRoute(waypoints, prefsState.value.osrmBaseUrl)
 
-    // ==================== SYNC & GOOGLE DRIVE ====================
+    // ==================== APPWRITE SYNC & DUAL BACKUP ====================
 
     fun syncNow() {
         viewModelScope.launch {
@@ -391,64 +452,123 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveDriveTokenFromOAuth(emailHint: String, accessToken: String) {
+    fun setBackupToggles(autoLocal: Boolean, autoCloud: Boolean) {
         viewModelScope.launch {
-            val fetchedEmail = repo.drive.fetchUserEmail(accessToken).getOrNull().orEmpty().ifBlank { emailHint }
-            repo.prefs.saveDriveToken(fetchedEmail.ifBlank { "Google Drive Connected" }, accessToken)
-            repo.drive.ensureFolderHierarchy(accessToken)
-            _uiEvents.emit(UiEvent.ShowMessage("Google Drive connected & MG TRAVELS folders ready"))
-            refreshDriveBackupsList()
+            repo.prefs.setBackupToggles(autoLocal, autoCloud)
         }
     }
 
-    fun disconnectDrive() {
+    fun setSafBackupTreeUri(uri: Uri) {
         viewModelScope.launch {
-            repo.prefs.clearDriveAuth()
-            _driveBackups.value = emptyList()
-            _uiEvents.emit(UiEvent.ShowMessage("Google Drive disconnected"))
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            repo.prefs.setSafBackupTreeUri(uri.toString())
+            refreshAllBackupLists()
+            _uiEvents.emit(UiEvent.ShowMessage("Selected custom backup folder for Documents/MG TRAVELS/Backups/"))
         }
     }
 
-    fun triggerDriveBackupNow() {
+    fun backupNowDual() {
+        val acc = prefsState.value.accountId
+        if (acc.isBlank()) return
         viewModelScope.launch {
-            repo.performDriveFullBackup().fold(
-                onSuccess = {
-                    _uiEvents.emit(UiEvent.ShowMessage("Backup uploaded: ${it.fileName}"))
-                    refreshDriveBackupsList()
-                },
-                onFailure = { _uiEvents.emit(UiEvent.ShowMessage(it.message ?: "Backup failed", true)) }
+            val res = repo.backupAllDatesNow(acc)
+            refreshAllBackupLists()
+            val isErr = res.localStatus == "FAILED" && res.cloudStatus == "FAILED"
+            _uiEvents.emit(
+                UiEvent.ShowMessage(
+                    "Local: ${res.localStatus} • Cloud: ${res.cloudStatus} (${res.cloudMessage})",
+                    isError = isErr
+                )
             )
         }
     }
 
-    fun refreshDriveBackupsList() {
+    fun retryCloudBackupsNow() {
+        val acc = prefsState.value.accountId
+        if (acc.isBlank()) return
         viewModelScope.launch {
-            repo.listDriveBackups().onSuccess { _driveBackups.value = it }
-        }
-    }
-
-    fun previewDriveBackupForRestore(file: DriveFileItem) {
-        viewModelScope.launch {
-            repo.downloadAndVerifyBackup(file).fold(
-                onSuccess = { _backupPreview.value = it },
-                onFailure = { _uiEvents.emit(UiEvent.ShowMessage(it.message ?: "Verification failed", true)) }
+            val res = repo.retryCloudBackups(acc)
+            refreshAllBackupLists()
+            _uiEvents.emit(
+                UiEvent.ShowMessage(
+                    "Cloud Backup: ${res.cloudStatus} • ${res.cloudMessage}",
+                    isError = res.cloudStatus == "FAILED"
+                )
             )
         }
     }
 
-    fun dismissBackupPreview() {
-        _backupPreview.value = null
+    fun refreshAllBackupLists() {
+        viewModelScope.launch {
+            _localPhoneBackups.value = repo.listLocalPhoneBackups()
+            repo.listAppwriteStorageBackups().onSuccess { files ->
+                _appwriteStorageBackups.value = files
+            }
+        }
     }
 
-    fun confirmRestoreBackup() {
-        val preview = _backupPreview.value ?: return
+    fun downloadAppwriteFileToPhone(file: AppwriteStorageFile) {
         viewModelScope.launch {
-            repo.confirmAndRestoreBackup(preview).fold(
-                onSuccess = {
-                    _backupPreview.value = null
-                    _uiEvents.emit(UiEvent.ShowMessage(it))
+            repo.downloadRemoteBackupToPhone(file).fold(
+                onSuccess = { saved ->
+                    refreshAllBackupLists()
+                    _uiEvents.emit(UiEvent.ShowMessage("Saved ${saved.savedFileName} to ${saved.relativeFolder}/"))
                 },
-                onFailure = { _uiEvents.emit(UiEvent.ShowMessage(it.message ?: "Restore failed", true)) }
+                onFailure = { err ->
+                    _uiEvents.emit(UiEvent.ShowMessage(err.message ?: "Download failed", true))
+                }
+            )
+        }
+    }
+
+    fun previewRestoreFromAppwrite(file: AppwriteStorageFile) {
+        viewModelScope.launch {
+            repo.previewRestoreFromAppwriteFile(file).fold(
+                onSuccess = { _xlsxRestorePreview.value = it },
+                onFailure = { _uiEvents.emit(UiEvent.ShowMessage(it.message ?: "Restore preview failed", true)) }
+            )
+        }
+    }
+
+    fun previewRestoreFromLocal(item: LocalBackupFileItem) {
+        viewModelScope.launch {
+            repo.previewRestoreFromLocalItem(item).fold(
+                onSuccess = { _xlsxRestorePreview.value = it },
+                onFailure = { _uiEvents.emit(UiEvent.ShowMessage(it.message ?: "Unable to read Excel backup", true)) }
+            )
+        }
+    }
+
+    fun previewRestoreFromUri(uri: Uri, displayName: String) {
+        viewModelScope.launch {
+            repo.previewRestoreFromUri(uri, displayName).fold(
+                onSuccess = { _xlsxRestorePreview.value = it },
+                onFailure = { _uiEvents.emit(UiEvent.ShowMessage(it.message ?: "Invalid Excel workbook", true)) }
+            )
+        }
+    }
+
+    fun dismissRestorePreview() {
+        _xlsxRestorePreview.value = null
+    }
+
+    fun confirmRestoreXlsx() {
+        val preview = _xlsxRestorePreview.value ?: return
+        viewModelScope.launch {
+            repo.confirmRestoreXlsx(preview).fold(
+                onSuccess = { msg ->
+                    _xlsxRestorePreview.value = null
+                    refreshAllBackupLists()
+                    _uiEvents.emit(UiEvent.ShowMessage(msg))
+                },
+                onFailure = { err ->
+                    _uiEvents.emit(UiEvent.ShowMessage(err.message ?: "Restore failed", true))
+                }
             )
         }
     }
@@ -459,9 +579,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val st = prefsState.value
             ReminderAndSyncWorker.scanAndGenerateReminders(
-                app, app.database, st.accountId, st.expiryReminderDays, st.dailySummaryNotifications
+                context = app,
+                db = app.database,
+                accountId = st.accountId,
+                reminderHoursBefore = st.reminderHoursBefore,
+                expiryThresholdDays = st.expiryReminderDays,
+                includeSummary = st.dailySummaryNotifications
             )
-            _uiEvents.emit(UiEvent.ShowMessage("Checked journeys, payments & document expiries"))
+            _uiEvents.emit(UiEvent.ShowMessage("Checked upcoming bookings, payments & document expiries"))
         }
     }
 
@@ -481,10 +606,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.prefs.setLanguageCode(code) }
     }
 
-    fun setDriveToggles(autoBackup: Boolean, autoReports: Boolean) {
-        viewModelScope.launch { repo.prefs.setDriveSettings(autoBackup, autoReports) }
-    }
-
     fun setMapProviders(nominatim: String, osrm: String) {
         viewModelScope.launch {
             repo.prefs.setMapProviders(nominatim, osrm)
@@ -493,60 +614,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setDailySummaryNotifications(enabled: Boolean) {
-        viewModelScope.launch { repo.prefs.setDailySummaryNotifications(enabled) }
-    }
-
-    // ==================== AKKU AI ASSISTANT ====================
-
-    fun toggleAkkuVoiceReply() {
-        _akkuVoiceReplyEnabled.value = !_akkuVoiceReplyEnabled.value
-        if (!_akkuVoiceReplyEnabled.value) tts?.stop()
-    }
-
-    fun askAkku(userText: String) {
-        val trimmed = userText.trim()
-        if (trimmed.isBlank()) return
-        val userMsg = AkkuChatMessage(
-            id = "USR-${UUID.randomUUID().toString().take(8)}",
-            sender = "USER",
-            text = trimmed
-        )
-        _akkuMessages.value = _akkuMessages.value + userMsg
         viewModelScope.launch {
-            _akkuLoading.value = true
-            val reply = akku.processPrompt(
-                accountId = prefsState.value.accountId,
-                userText = trimmed,
-                history = _akkuMessages.value,
-                lang = currentLanguage()
-            )
-            _akkuLoading.value = false
-            _akkuMessages.value = _akkuMessages.value + reply
-            if (_akkuVoiceReplyEnabled.value && ttsReady) {
-                val locale = if (currentLanguage() == AppLanguage.HI) Locale("hi", "IN") else Locale("en", "IN")
-                tts?.language = locale
-                tts?.speak(reply.text, TextToSpeech.QUEUE_FLUSH, null, reply.id)
-            }
-            reply.suggestedRoute?.let { _uiEvents.emit(UiEvent.Navigate(it)) }
+            val st = prefsState.value
+            repo.prefs.setReminderSettings(enabled, st.reminderHoursBefore, st.expiryReminderDays)
         }
     }
 
-    fun confirmAkkuAction(messageId: String, action: AkkuPendingAction) {
+    fun setReminderSettings(dailySummary: Boolean, hoursBefore: Int, expiryDays: Int) {
         viewModelScope.launch {
-            _akkuLoading.value = true
-            val result = akku.executeConfirmedAction(prefsState.value.accountId, action)
-            _akkuLoading.value = false
-            _akkuMessages.value = _akkuMessages.value.map {
-                if (it.id == messageId) it.copy(pendingAction = null) else it
-            } + AkkuChatMessage(
-                id = "ACT-RES-${System.currentTimeMillis()}",
-                sender = "AKKU",
-                text = result
-            )
+            repo.prefs.setReminderSettings(dailySummary, hoursBefore, expiryDays)
+            _uiEvents.emit(UiEvent.ShowMessage("Reminder timing updated ($hoursBefore hrs lead time)"))
         }
-    }
-
-    fun clearAkkuChat() {
-        _akkuMessages.value = emptyList()
     }
 }

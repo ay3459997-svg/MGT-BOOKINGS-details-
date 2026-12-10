@@ -4,11 +4,8 @@ import android.app.Application
 import com.example.core.SecurePreferences
 import com.example.data.local.MgTravelsDatabase
 import com.example.data.remote.AppwriteClient
-import com.example.data.remote.GeminiApiService
-import com.example.data.remote.GoogleDriveService
 import com.example.data.remote.OsmMapsService
 import com.example.data.repository.MgTravelsRepository
-import com.example.domain.AkkuAssistantEngine
 import com.example.domain.NotificationHelper
 import com.example.domain.ReminderAndSyncWorker
 import org.osmdroid.config.Configuration
@@ -21,12 +18,9 @@ class MgTravelsApp : Application() {
         private set
     lateinit var repository: MgTravelsRepository
         private set
-    lateinit var akkuEngine: AkkuAssistantEngine
-        private set
 
     override fun onCreate() {
         super.onCreate()
-        // Configure OSMDroid user-agent and tile cache in app private storage (zero storage permissions needed)
         Configuration.getInstance().apply {
             userAgentValue = "MGTravelsAndroid/1.0"
             osmdroidBasePath = File(filesDir, "osmdroid")
@@ -40,10 +34,8 @@ class MgTravelsApp : Application() {
             db = database,
             prefs = preferences,
             appwrite = AppwriteClient(),
-            drive = GoogleDriveService(),
             osm = OsmMapsService()
         )
-        akkuEngine = AkkuAssistantEngine(repository, GeminiApiService())
 
         NotificationHelper.ensureChannels(this)
         ReminderAndSyncWorker.schedule(this)

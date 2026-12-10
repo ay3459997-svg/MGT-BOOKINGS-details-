@@ -32,10 +32,11 @@ import com.example.data.remote.RoutePoint
 import com.example.ui.components.DatePickerField
 import com.example.ui.components.OsmMapContainer
 import com.example.ui.components.TimePicker12Field
+import android.content.Context
+import android.location.LocationManager
 import com.example.ui.theme.RoyalCobalt
 import com.example.ui.theme.SoftAmberBg
 import com.example.ui.theme.StatusPending
-import com.google.android.gms.location.LocationServices
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -170,20 +171,23 @@ fun AddEditBookingScreen(
 
     @SuppressLint("MissingPermission")
     fun useCurrentGpsLocation() {
-        val fused = LocationServices.getFusedLocationProviderClient(context)
-        fused.lastLocation.addOnSuccessListener { loc ->
-            if (loc != null) {
-                val pt = RoutePoint(loc.latitude, loc.longitude)
-                pickupPoint = pt
-                mapCenter = pt
-                scope.launch {
-                    val addr = onReverseGeocode(loc.latitude, loc.longitude).getOrElse { "%.5f, %.5f".format(loc.latitude, loc.longitude) }
-                    pickupAddress = addr
-                }
-                recalculateRouteIfReady()
-            } else {
-                mapStatusMsg = "Unable to acquire current GPS fix. Tap the map or search address."
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val loc = listOfNotNull(
+            lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER),
+            lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER),
+            lm?.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
+        ).maxByOrNull { it.time }
+        if (loc != null) {
+            val pt = RoutePoint(loc.latitude, loc.longitude)
+            pickupPoint = pt
+            mapCenter = pt
+            scope.launch {
+                val addr = onReverseGeocode(loc.latitude, loc.longitude).getOrElse { "%.5f, %.5f".format(loc.latitude, loc.longitude) }
+                pickupAddress = addr
             }
+            recalculateRouteIfReady()
+        } else {
+            mapStatusMsg = "Unable to acquire last GPS fix. Tap the map or search address."
         }
     }
 
