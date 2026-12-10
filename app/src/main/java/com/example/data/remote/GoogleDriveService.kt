@@ -79,6 +79,11 @@ class GoogleDriveService(
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(45, TimeUnit.SECONDS)
             .build()
+
+        fun isAuthFailure(t: Throwable?): Boolean = t is DriveAuthException
+
+        fun isRetryableFailure(t: Throwable?): Boolean =
+            t is IOException || (t is DriveUploadException && t.isRetryable)
     }
 
     private fun throwMappedHttpError(action: String, code: Int, body: String): Nothing {
@@ -463,11 +468,5 @@ class GoogleDriveService(
                 body
             }
         }
-    }
-
-    companion object Helpers {
-        fun isAuthFailure(t: Throwable?): Boolean = t is DriveAuthException
-        fun isRetryableFailure(t: Throwable?): Boolean =
-            t is IOException || (t is DriveUploadException && t.isRetryable)
     }
 }
