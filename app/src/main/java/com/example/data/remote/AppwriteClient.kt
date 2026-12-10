@@ -85,6 +85,28 @@ class AppwriteClient(
         return if (!msg.isNullOrBlank()) msg else fallback
     }
 
+    private fun Request.Builder.withAppwriteHeaders(
+        projectId: String,
+        sessionSecret: String? = null
+    ): Request.Builder = apply {
+        addHeader("X-Appwrite-Project", projectId.trim())
+        addHeader("X-Appwrite-Response-Format", "1.6.0")
+        val cleanSecret = sessionSecret?.trim().orEmpty()
+        if (cleanSecret.isNotBlank()) {
+            addHeader("X-Appwrite-Session", cleanSecret)
+        }
+    }
+
+    private fun requireValidSession(sessionSecret: String) {
+        val clean = sessionSecret.trim()
+        if (clean.isBlank() || clean.startsWith("SES-")) {
+            throw AppwriteHttpException(
+                401,
+                "Authenticated Appwrite user session is missing or offline-only. Sign out and sign in with your Appwrite Cloud account."
+            )
+        }
+    }
+
     suspend fun createAccountAndLogin(
         endpoint: String,
         projectId: String,
@@ -105,7 +127,7 @@ class AppwriteClient(
 
             val createReq = Request.Builder()
                 .url("$base/account")
-                .addHeader("X-Appwrite-Project", projectId)
+                .withAppwriteHeaders(projectId)
                 .post(createBody)
                 .build()
 
@@ -130,6 +152,7 @@ class AppwriteClient(
     ): Result<AppwriteAuthResult> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
+            val resolvedProject = projectId.trim()
             val body = mapAdapter.toJson(
                 mapOf(
                     "email" to email.trim(),
@@ -139,13 +162,13 @@ class AppwriteClient(
 
             val req = Request.Builder()
                 .url("$base/account/sessions/email")
-                .addHeader("X-Appwrite-Project", projectId)
+                .withAppwriteHeaders(resolvedProject)
                 .post(body)
                 .build()
 
             var sessionId = ""
             var userId = ""
-            var sessionSecret = ""
+            var candidates: List<String> = emptyList()
 
             http.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
@@ -158,33 +181,73 @@ class AppwriteClient(
                 val map = parseMap(bodyStr)
                 sessionId = map["\$id"]?.toString().orEmpty()
                 userId = map["userId"]?.toString().orEmpty()
-                sessionSecret = extractSessionSecret(
+                candidates = collectSessionSecretCandidates(
                     map = map,
                     fallbackCookiesHeader = resp.header("X-Fallback-Cookies").orEmpty(),
                     setCookieHeaders = resp.headers("Set-Cookie"),
-                    projectId = projectId
+                    projectId = resolvedProject
                 )
             }
 
-            val profile = fetchCurrentAccount(endpoint, projectId, sessionSecret).getOrNull()
+            if (candidates.isEmpty()) {
+                throw AppwriteHttpException(
+                    401,
+                    "Appwrite login succeeded but did not issue an active session token. Verify Project ID and Appwrite endpoint."
+                )
+            }
+
+            var verifiedSecret = ""
+            var verifiedProfile: Triple<String, String, String>? = null
+            var lastVerifyError: Throwable? = null
+
+            for (candidate in candidates) {
+                val res = fetchCurrentAccount(endpoint, resolvedProject, candidate)
+                if (res.isSuccess) {
+                    verifiedSecret = candidate
+                    verifiedProfile = res.getOrNull()
+                    break
+                } else {
+                    lastVerifyError = res.exceptionOrNull()
+                }
+            }
+
+            if (verifiedSecret.isBlank() || verifiedProfile == null) {
+                val err = lastVerifyError
+                if (err is AppwriteHttpException) throw err
+                throw AppwriteHttpException(
+                    401,
+                    err?.message ?: "Unable to verify Appwrite session against /account."
+                )
+            }
+
             AppwriteAuthResult(
-                userId = profile?.first?.ifBlank { null } ?: userId,
-                email = profile?.second?.ifBlank { null } ?: email.trim(),
-                name = profile?.third?.ifBlank { null } ?: email.substringBefore("@"),
+                userId = verifiedProfile.first.ifBlank { userId },
+                email = verifiedProfile.second.ifBlank { email.trim() },
+                name = verifiedProfile.third.ifBlank { email.substringBefore("@") },
                 sessionId = sessionId,
-                sessionSecret = sessionSecret
+                sessionSecret = verifiedSecret
             )
         }
     }
 
-    private fun extractSessionSecret(
+    /**
+     * Collects candidate session tokens in order of Appwrite Cloud preference:
+     * 1. Explicit JSON `secret` field (if returned by Appwrite SSR/test server)
+     * 2. Full `a_session_<projectId>` cookie / X-Fallback-Cookies base64 envelope
+     *    (used directly by Appwrite's `X-Appwrite-Session` -> `Auth::decodeSession`)
+     * 3. Inner `"secret"` field decoded from the base64 cookie JSON (fallback for legacy servers)
+     */
+    private fun collectSessionSecretCandidates(
         map: Map<String, Any?>,
         fallbackCookiesHeader: String,
         setCookieHeaders: List<String>,
         projectId: String
-    ): String {
+    ): List<String> {
+        val result = mutableListOf<String>()
         val rawBodySecret = map["secret"]?.toString().orEmpty().trim()
-        if (rawBodySecret.isNotBlank()) return rawBodySecret
+        if (rawBodySecret.isNotBlank()) {
+            result += rawBodySecret
+        }
 
         val fallbackMap = parseMap(fallbackCookiesHeader)
         val fromFallback = (fallbackMap["a_session_$projectId"]
@@ -201,15 +264,19 @@ class AppwriteClient(
                 .orEmpty()
         }.trim()
 
-        if (rawCookie.isBlank()) return ""
-
-        // Appwrite encodes fallback/cookie sessions as base64({"id":"...","secret":"..."})
-        val decodedJson = decodeBase64Utf8(rawCookie)
-        if (!decodedJson.isNullOrBlank() && decodedJson.trimStart().startsWith("{")) {
-            val innerSecret = parseMap(decodedJson)["secret"]?.toString().orEmpty().trim()
-            if (innerSecret.isNotBlank()) return innerSecret
+        if (rawCookie.isNotBlank()) {
+            result += rawCookie
+            // Also keep decoded inner secret as fallback if a custom Appwrite deployment expects it
+            val decodedJson = decodeBase64Utf8(rawCookie)
+            if (!decodedJson.isNullOrBlank() && decodedJson.trimStart().startsWith("{")) {
+                val innerSecret = parseMap(decodedJson)["secret"]?.toString().orEmpty().trim()
+                if (innerSecret.isNotBlank()) {
+                    result += innerSecret
+                }
+            }
         }
-        return rawCookie
+
+        return result.filter { it.isNotBlank() && !it.startsWith("SES-") }.distinct()
     }
 
     private fun decodeBase64Utf8(input: String): String? {
@@ -241,18 +308,21 @@ class AppwriteClient(
         sessionSecret: String
     ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
         runCatching {
+            requireValidSession(sessionSecret)
             val base = cleanEndpoint(endpoint)
             val req = Request.Builder()
                 .url("$base/account")
-                .addHeader("X-Appwrite-Project", projectId)
-                .addHeader("X-Appwrite-Session", sessionSecret)
+                .withAppwriteHeaders(projectId, sessionSecret)
                 .get()
                 .build()
 
             http.newCall(req).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw AppwriteHttpException(resp.code, "Session verification failed (${resp.code})")
+                    throw AppwriteHttpException(
+                        resp.code,
+                        extractErrorMessage(bodyStr, "Session verification failed (${resp.code})")
+                    )
                 }
                 val map = parseMap(bodyStr)
                 Triple(
@@ -551,35 +621,76 @@ class AppwriteClient(
     ): Result<AppwriteStorageFile> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
+            val resolvedProject = projectId.trim()
             val resolvedBucket = bucketId.trim().ifBlank { DEFAULT_BUCKET_ID }
-            val multipart = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("fileId", fileId)
-                .addFormDataPart("file", fileName, bytes.toRequestBody(mimeType.toMediaType()))
-                .apply {
-                    userPermissions(accountId).forEach { perm ->
-                        addFormDataPart("permissions[]", perm)
+            require(resolvedProject.isNotBlank()) { "Appwrite Project ID is required." }
+            requireValidSession(sessionSecret)
+
+            // Individual file permissions MUST NEVER include create(...) permissions
+            val sanitizedPermissions = userPermissions(accountId)
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.startsWith("create(", ignoreCase = true) }
+
+            fun executeUpload(includeFilePermissions: Boolean): Pair<Int, String> {
+                val multipart = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("fileId", fileId)
+                    .addFormDataPart("file", fileName, bytes.toRequestBody(mimeType.toMediaType()))
+                    .apply {
+                        if (includeFilePermissions) {
+                            sanitizedPermissions.forEach { perm ->
+                                addFormDataPart("permissions[]", perm)
+                            }
+                        }
                     }
-                }
-                .build()
+                    .build()
 
-            val req = Request.Builder()
-                .url("$base/storage/buckets/$resolvedBucket/files")
-                .addHeader("X-Appwrite-Project", projectId.trim())
-                .addHeader("X-Appwrite-Session", sessionSecret)
-                .post(multipart)
-                .build()
+                val req = Request.Builder()
+                    .url("$base/storage/buckets/$resolvedBucket/files")
+                    .withAppwriteHeaders(resolvedProject, sessionSecret)
+                    .post(multipart)
+                    .build()
 
-            http.newCall(req).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw AppwriteHttpException(
-                        resp.code,
-                        extractErrorMessage(bodyStr, "Appwrite storage upload failed (${resp.code})")
-                    )
+                return http.newCall(req).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
                 }
-                parseStorageFile(parseMap(bodyStr), resolvedBucket)
             }
+
+            var (code, bodyStr) = executeUpload(includeFilePermissions = sanitizedPermissions.isNotEmpty())
+            // If bucket has File Security disabled, Appwrite rejects per-file permissions[] with 400 -> retry once relying on bucket-level Users CRUD permissions
+            if (code == 400 && sanitizedPermissions.isNotEmpty() &&
+                (bodyStr.contains("file security", ignoreCase = true) ||
+                    bodyStr.contains("permissions", ignoreCase = true))
+            ) {
+                val retry = executeUpload(includeFilePermissions = false)
+                code = retry.first
+                bodyStr = retry.second
+            }
+
+            if (code !in 200..299) {
+                val rawErr = extractErrorMessage(bodyStr, "Appwrite storage upload failed ($code)")
+                val detailedErr = formatStoragePermissionError(code, rawErr, resolvedBucket)
+                throw AppwriteHttpException(code, detailedErr)
+            }
+
+            val uploaded = parseStorageFile(parseMap(bodyStr), resolvedBucket)
+            if (uploaded.id.isBlank()) {
+                throw AppwriteHttpException(502, "Appwrite did not confirm a file ID after upload.")
+            }
+            uploaded
+        }
+    }
+
+    private fun formatStoragePermissionError(statusCode: Int, rawMessage: String, bucketId: String): String {
+        val isGuestScopeErr = rawMessage.contains("guests", ignoreCase = true) ||
+            rawMessage.contains("Only [\"any\",\"guests\"]", ignoreCase = true)
+        val isCreatePermErr = rawMessage.contains("Missing \"create\" permission", ignoreCase = true)
+        return when {
+            isGuestScopeErr ->
+                "$rawMessage — Active Appwrite user session was not authenticated (treated as Guest). Sign out and sign in again with your Appwrite account, and confirm bucket '$bucketId' allows Users Create/Read/Update/Delete."
+            (statusCode == 401 || statusCode == 403) && isCreatePermErr ->
+                "$rawMessage — Configure bucket '$bucketId' permissions in Appwrite Console for role Users (Create, Read, Update, Delete)."
+            else -> rawMessage
         }
     }
 
@@ -592,6 +703,7 @@ class AppwriteClient(
         sessionSecret: String
     ): Result<List<AppwriteStorageFile>> = withContext(Dispatchers.IO) {
         runCatching {
+            requireValidSession(sessionSecret)
             val base = cleanEndpoint(endpoint)
             val resolvedProject = projectId.trim()
             val resolvedBucket = bucketId.trim().ifBlank { DEFAULT_BUCKET_ID }
@@ -605,8 +717,7 @@ class AppwriteClient(
                 val url = buildListFilesUrl(base, resolvedBucket, queryMode, pageSize, offset, cursorId)
                 val req = Request.Builder()
                     .url(url)
-                    .addHeader("X-Appwrite-Project", resolvedProject)
-                    .addHeader("X-Appwrite-Session", sessionSecret)
+                    .withAppwriteHeaders(resolvedProject, sessionSecret)
                     .get()
                     .build()
 
@@ -701,12 +812,12 @@ class AppwriteClient(
         sessionSecret: String
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
+            requireValidSession(sessionSecret)
             val base = cleanEndpoint(endpoint)
             val resolvedBucket = bucketId.trim().ifBlank { DEFAULT_BUCKET_ID }
             val req = Request.Builder()
                 .url("$base/storage/buckets/$resolvedBucket/files/$fileId/download")
-                .addHeader("X-Appwrite-Project", projectId.trim())
-                .addHeader("X-Appwrite-Session", sessionSecret)
+                .withAppwriteHeaders(projectId, sessionSecret)
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->
@@ -750,10 +861,26 @@ class AppwriteClient(
         private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
         val mapAdapter = moshi.adapter<Map<String, Any?>>(mapType)
 
-        fun userPermissions(accountId: String): List<String> = listOf(
-            "read(\"user:$accountId\")",
-            "update(\"user:$accountId\")",
-            "delete(\"user:$accountId\")"
+        /**
+         * Individual file/document permissions for an authenticated Appwrite user.
+         * Never includes `create(...)`, because create permissions apply at the bucket/collection level only.
+         */
+        fun userPermissions(accountId: String): List<String> {
+            val cleanId = accountId.trim()
+            if (cleanId.isBlank()) return emptyList()
+            return listOf(
+                "read(\"user:$cleanId\")",
+                "update(\"user:$cleanId\")",
+                "delete(\"user:$cleanId\")"
+            )
+        }
+
+        /** Recommended bucket-level CRUD permissions for authenticated users (`Role.users()`). */
+        val RECOMMENDED_BUCKET_PERMISSIONS = listOf(
+            "create(\"users\")",
+            "read(\"users\")",
+            "update(\"users\")",
+            "delete(\"users\")"
         )
 
         fun isAuthFailure(err: Throwable?): Boolean =

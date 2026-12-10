@@ -614,9 +614,9 @@ class MgTravelsRepository(
         }
 
         val token = prefs.getDecryptedSessionToken()
-        if (token.isBlank()) {
-            _syncState.value = "Session token missing"
-            return Result.failure(IllegalStateException("Session expired. Please sign in again."))
+        if (state.authMode != "APPWRITE" || token.isBlank() || token.startsWith("SES-")) {
+            _syncState.value = "Appwrite sign-in required"
+            return Result.failure(IllegalStateException("Appwrite session expired or offline-only. Please sign out and sign in with your Appwrite account."))
         }
 
         _syncState.value = "Syncing..."
@@ -830,7 +830,13 @@ class MgTravelsRepository(
         }
 
         val token = prefs.getDecryptedSessionToken()
-        if (uploadToAppwrite && state.appwriteProjectId.isNotBlank() && token.isNotBlank() && isNetworkAvailable()) {
+        if (uploadToAppwrite &&
+            state.authMode == "APPWRITE" &&
+            state.appwriteProjectId.isNotBlank() &&
+            token.isNotBlank() &&
+            !token.startsWith("SES-") &&
+            isNetworkAvailable()
+        ) {
             val (year, month) = DateTimeUtils.yearAndMonthFolderParts(
                 if (periodKey.length == 10) periodKey else DateTimeUtils.todayDateString()
             )
@@ -888,7 +894,13 @@ class MgTravelsRepository(
         var remoteFileId: String? = null
         val state = prefs.stateFlow.first()
         val token = prefs.getDecryptedSessionToken()
-        if (uploadToAppwrite && state.appwriteProjectId.isNotBlank() && token.isNotBlank() && isNetworkAvailable()) {
+        if (uploadToAppwrite &&
+            state.authMode == "APPWRITE" &&
+            state.appwriteProjectId.isNotBlank() &&
+            token.isNotBlank() &&
+            !token.startsWith("SES-") &&
+            isNetworkAvailable()
+        ) {
             val res = appwrite.uploadStorageFile(
                 endpoint = state.appwriteEndpoint,
                 projectId = state.appwriteProjectId,
@@ -928,7 +940,8 @@ class MgTravelsRepository(
                 sessionSecret = token,
                 isOnline = isNetworkAvailable(),
                 safTreeUri = state.safBackupTreeUri,
-                forceSave = forceSave
+                forceSave = forceSave,
+                authMode = state.authMode
             )
             if (result.needsRetry) {
                 AppwriteBackupWorker.enqueue(context)
@@ -961,7 +974,8 @@ class MgTravelsRepository(
                 appwriteProjectId = state.appwriteProjectId,
                 appwriteBucketId = state.appwriteBucketId,
                 sessionSecret = token,
-                isOnline = isNetworkAvailable()
+                isOnline = isNetworkAvailable(),
+                authMode = state.authMode
             )
             if (result.needsRetry) {
                 AppwriteBackupWorker.enqueue(context)
@@ -1009,8 +1023,8 @@ class MgTravelsRepository(
     suspend fun previewRestoreFromAppwriteFile(remoteFile: AppwriteStorageFile): Result<XlsxRestorePreview> {
         val state = prefs.stateFlow.first()
         val token = prefs.getDecryptedSessionToken()
-        if (state.appwriteProjectId.isBlank() || token.isBlank()) {
-            return Result.failure(IllegalStateException("Appwrite session required."))
+        if (state.authMode != "APPWRITE" || state.appwriteProjectId.isBlank() || token.isBlank() || token.startsWith("SES-")) {
+            return Result.failure(IllegalStateException("Authenticated Appwrite Cloud session required."))
         }
         return appwrite.downloadStorageFile(
             endpoint = state.appwriteEndpoint,
@@ -1061,8 +1075,8 @@ class MgTravelsRepository(
     suspend fun downloadRemoteBackupToPhone(remoteFile: AppwriteStorageFile): Result<LocalBackupWriteResult> {
         val state = prefs.stateFlow.first()
         val token = prefs.getDecryptedSessionToken()
-        if (state.appwriteProjectId.isBlank() || token.isBlank()) {
-            return Result.failure(IllegalStateException("Appwrite session required."))
+        if (state.authMode != "APPWRITE" || state.appwriteProjectId.isBlank() || token.isBlank() || token.startsWith("SES-")) {
+            return Result.failure(IllegalStateException("Authenticated Appwrite Cloud session required."))
         }
         return appwrite.downloadStorageFile(
             endpoint = state.appwriteEndpoint,

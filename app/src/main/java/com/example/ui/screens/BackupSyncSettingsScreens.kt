@@ -250,6 +250,15 @@ fun DualBackupScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = RoyalCobalt
                     )
+                    Text(
+                        text = when {
+                            prefs.appwriteProjectId.isBlank() -> "Appwrite Project ID: Not configured"
+                            prefs.authMode != "APPWRITE" -> "Session: Offline Vault (Sign out & sign in with Appwrite Cloud for uploads/listing)"
+                            else -> "Session: Authenticated Appwrite User (${prefs.email.ifBlank { prefs.accountId }})"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (prefs.appwriteProjectId.isNotBlank() && prefs.authMode != "APPWRITE") StatusCancelled else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text(bi(lang, "Auto Appwrite Cloud Backup", "ऑटो Appwrite क्लाउड बैकअप"), style = MaterialTheme.typography.bodySmall)
                         Switch(

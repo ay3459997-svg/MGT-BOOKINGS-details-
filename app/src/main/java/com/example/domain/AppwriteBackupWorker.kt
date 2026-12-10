@@ -82,7 +82,8 @@ class AppwriteBackupWorker(
             appwriteProjectId = state.appwriteProjectId,
             appwriteBucketId = state.appwriteBucketId,
             sessionSecret = token,
-            isOnline = true
+            isOnline = true,
+            authMode = state.authMode
         )
 
         return if (result.needsRetry) Result.retry() else Result.success()

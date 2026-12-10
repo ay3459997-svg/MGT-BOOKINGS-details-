@@ -555,6 +555,7 @@ class MgTravelsFinalTest {
             // Base64 of {"id":"SES-C1","secret":"cookie-sec-999"}
             val encodedCookie = "eyJpZCI6IlNFUy1DMSIsInNlY3JldCI6ImNvb2tpZS1zZWMtOTk5In0="
 
+            // Case 1: Modern Appwrite Cloud accepts the canonical base64 cookie payload in X-Appwrite-Session
             server.enqueue(
                 MockResponse()
                     .setResponseCode(201)
@@ -567,16 +568,145 @@ class MgTravelsFinalTest {
                     .setBody("""{"${'$'}id":"USER-COOKIE","email":"mg@travels.in","name":"MG Admin"}""")
             )
 
-            val res = client.loginWithEmail(baseUrl, "PROJ1", "mg@travels.in", "pass1234")
-            assertTrue(res.isSuccess)
-            val auth = res.getOrThrow()
-            assertEquals("cookie-sec-999", auth.sessionSecret)
+            val res1 = client.loginWithEmail(baseUrl, "PROJ1", "mg@travels.in", "pass1234")
+            assertTrue(res1.isSuccess)
+            assertEquals(encodedCookie, res1.getOrThrow().sessionSecret)
             server.takeRequest()
-            val acctReq = server.takeRequest()
-            assertEquals("cookie-sec-999", acctReq.getHeader("X-Appwrite-Session"))
+            val acctReq1 = server.takeRequest()
+            assertEquals(encodedCookie, acctReq1.getHeader("X-Appwrite-Session"))
+
+            // Case 2: Older/custom server rejects encodedCookie (401) and accepts decoded inner secret (200)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(201)
+                    .addHeader("Set-Cookie", "a_session_PROJ1=$encodedCookie; Path=/; HttpOnly")
+                    .setBody("""{"${'$'}id":"SES-C1","userId":"USER-COOKIE"}""")
+            )
+            server.enqueue(MockResponse().setResponseCode(401).setBody("""{"message":"Unauthorized"}"""))
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"${'$'}id":"USER-COOKIE","email":"mg@travels.in","name":"MG Admin"}""")
+            )
+
+            val res2 = client.loginWithEmail(baseUrl, "PROJ1", "mg@travels.in", "pass1234")
+            assertTrue(res2.isSuccess)
+            assertEquals("cookie-sec-999", res2.getOrThrow().sessionSecret)
+            server.takeRequest()
+            server.takeRequest()
+            val acctReq2 = server.takeRequest()
+            assertEquals("cookie-sec-999", acctReq2.getHeader("X-Appwrite-Session"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun appwriteStorageUploadNeverSendsCreateFilePermissionAndHandlesEndToEndExcelRestore() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/v1").toString()
+            val client = AppwriteClient()
+
+            // Verify userPermissions contains only read/update/delete for the user, NEVER create(...)
+            val perms = AppwriteClient.userPermissions("USER-88")
+            assertEquals(3, perms.size)
+            assertTrue(perms.contains("""read("user:USER-88")"""))
+            assertTrue(perms.contains("""update("user:USER-88")"""))
+            assertTrue(perms.contains("""delete("user:USER-88")"""))
+            assertFalse(perms.any { it.startsWith("create(") })
+
+            // Offline SES- token must fail cleanly without hitting Appwrite as guests
+            val offlineUpload = client.uploadStorageFile(
+                endpoint = baseUrl,
+                projectId = "PROJ-1",
+                bucketId = "mg_travels_excel_backups",
+                fileName = "MG-TRAVELS-EXCEL/2026/December/10-12-2026.xlsx",
+                bytes = byteArrayOf(1, 2, 3),
+                accountId = "USER-88",
+                sessionSecret = "SES-offline123"
+            )
+            assertTrue(offlineUpload.isFailure)
+            assertEquals(0, server.requestCount)
+
+            // Generate real XLSX backup bytes
+            val booking = sampleBooking(id = "B-RT", code = "BK-777", totalAmount = 6500.0, advancePayment = 2500.0)
+            val xlsxBytes = XlsxReportGenerator.generateReportToDir(
+                tempFolder.newFolder("e2e"),
+                "DAILY_BACKUP",
+                "10-12-2026",
+                listOf(booking)
+            ).file.readBytes()
+
+            // 1. Upload XLSX
+            server.enqueue(
+                MockResponse().setResponseCode(201).setBody(
+                    """{"${'$'}id":"FILE-777","bucketId":"mg_travels_excel_backups","name":"MG-TRAVELS-EXCEL/2026/December/10-12-2026.xlsx","mimeType":"${AppwriteClient.XLSX_MIME}","sizeOriginal":${xlsxBytes.size},"${'$'}createdAt":"2026-12-10T11:00:00Z","${'$'}updatedAt":"2026-12-10T11:00:00Z"}"""
+                )
+            )
+            val uploadRes = client.uploadStorageFile(
+                endpoint = baseUrl,
+                projectId = "PROJ-1",
+                bucketId = "mg_travels_excel_backups",
+                fileName = "MG-TRAVELS-EXCEL/2026/December/10-12-2026.xlsx",
+                bytes = xlsxBytes,
+                accountId = "USER-88",
+                sessionSecret = "valid-session-tok"
+            )
+            assertTrue(uploadRes.isSuccess)
+            val uploadReq = server.takeRequest()
+            val uploadBody = uploadReq.body.readUtf8()
+            assertTrue(uploadBody.contains("""read("user:USER-88")"""))
+            assertTrue(uploadBody.contains("""update("user:USER-88")"""))
+            assertTrue(uploadBody.contains("""delete("user:USER-88")"""))
+            assertFalse("Must never pass create() permission in createFile", uploadBody.contains("create(\"users\")"))
+            assertFalse("Must never pass create() permission in createFile", uploadBody.contains("create(\"user:"))
+
+            // 2. List XLSX
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"total":1,"files":[{"${'$'}id":"FILE-777","bucketId":"mg_travels_excel_backups","name":"MG-TRAVELS-EXCEL/2026/December/10-12-2026.xlsx","mimeType":"${AppwriteClient.XLSX_MIME}","sizeOriginal":${xlsxBytes.size},"${'$'}createdAt":"2026-12-10T11:00:00Z","${'$'}updatedAt":"2026-12-10T11:00:00Z"}]}"""
+                )
+            )
+            val listed = client.listStorageFiles(baseUrl, "PROJ-1", "mg_travels_excel_backups", "valid-session-tok").getOrThrow()
+            assertEquals(1, listed.size)
+            assertEquals("FILE-777", listed.single().id)
+            server.takeRequest()
+
+            // 3. Download & Restore XLSX
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(okio.Buffer().write(xlsxBytes))
+            )
+            val downloaded = client.downloadStorageFile(baseUrl, "PROJ-1", "mg_travels_excel_backups", "FILE-777", "valid-session-tok").getOrThrow()
+            val restored = XlsxReportGenerator.parseBookingsFromXlsx(downloaded, "USER-88").getOrThrow()
+            assertEquals(1, restored.size)
+            assertEquals("BK-777", restored.single().bookingCode)
+            assertEquals(6500.0, restored.single().totalAmount, 0.01)
+
+            // 4. Guest permission error surfaces meaningful message instead of silent success
+            server.enqueue(
+                MockResponse().setResponseCode(401).setBody(
+                    """{"message":"Missing \"create\" permission for role \"users\". Only [\"any\",\"guests\"] scopes are allowed and [\"users\"] was given.","code":401}"""
+                )
+            )
+            val permErr = client.uploadStorageFile(
+                endpoint = baseUrl,
+                projectId = "PROJ-1",
+                bucketId = "mg_travels_excel_backups",
+                fileName = "MG-TRAVELS-EXCEL/2026/December/10-12-2026.xlsx",
+                bytes = xlsxBytes,
+                accountId = "USER-88",
+                sessionSecret = "stale-tok"
+            )
+            assertTrue(permErr.isFailure)
+            val msg = permErr.exceptionOrNull()!!.message!!
+            assertTrue(msg.contains("Missing \"create\" permission"))
+            assertTrue(msg.contains("mg_travels_excel_backups"))
         } finally {
             server.shutdown()
         }
     }
 }
+
 

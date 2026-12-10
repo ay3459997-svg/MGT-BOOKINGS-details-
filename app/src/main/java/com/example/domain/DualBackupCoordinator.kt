@@ -127,7 +127,8 @@ class DualBackupCoordinator(
         sessionSecret: String,
         isOnline: Boolean,
         safTreeUri: String = "",
-        forceSave: Boolean = false
+        forceSave: Boolean = false,
+        authMode: String = "APPWRITE"
     ): DualBackupResult {
         val uniqueDates = dateKeys.filter { it.isNotBlank() }.distinct()
             .ifEmpty { listOf(DateTimeUtils.todayDateString()) }
@@ -249,7 +250,8 @@ class DualBackupCoordinator(
             appwriteProjectId = appwriteProjectId,
             appwriteBucketId = appwriteBucketId,
             sessionSecret = sessionSecret,
-            isOnline = isOnline
+            isOnline = isOnline,
+            authMode = authMode
         )
 
         return cloudResult.copy(
@@ -304,7 +306,8 @@ class DualBackupCoordinator(
         appwriteProjectId: String,
         appwriteBucketId: String,
         sessionSecret: String,
-        isOnline: Boolean
+        isOnline: Boolean,
+        authMode: String = "APPWRITE"
     ): DualBackupResult {
         val pending = store.getPendingQueue(accountId)
         if (pending.isEmpty()) {
@@ -318,8 +321,8 @@ class DualBackupCoordinator(
             )
         }
 
-        if (appwriteProjectId.isBlank() || sessionSecret.isBlank()) {
-            val msg = "${pending.size} Excel backup(s) pending Appwrite Cloud login/configuration."
+        if (appwriteProjectId.isBlank()) {
+            val msg = "${pending.size} Excel backup(s) pending Appwrite Project ID configuration."
             store.setCloudBackupStatus("PENDING", msg)
             return DualBackupResult(
                 localStatus = "SUCCESSFUL",
@@ -327,6 +330,20 @@ class DualBackupCoordinator(
                 cloudStatus = "PENDING",
                 cloudMessage = msg,
                 pendingCount = pending.size
+            )
+        }
+
+        if (authMode != "APPWRITE" || sessionSecret.isBlank() || sessionSecret.startsWith("SES-")) {
+            val msg = "Appwrite Cloud authentication required (${pending.size} queued). Sign out and sign in with your Appwrite account to upload."
+            store.setCloudBackupStatus("FAILED", msg)
+            return DualBackupResult(
+                localStatus = "SUCCESSFUL",
+                localMessage = "",
+                cloudStatus = "FAILED",
+                cloudMessage = msg,
+                pendingCount = pending.size,
+                failedCount = pending.size,
+                needsRetry = false
             )
         }
 
