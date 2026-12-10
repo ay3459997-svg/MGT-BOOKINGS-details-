@@ -9,6 +9,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 import java.util.UUID
 
 private val Context.dataStore by preferencesDataStore(name = "mg_travels_secure_prefs")
@@ -28,6 +29,8 @@ data class AppPreferencesState(
     val driveConnectedEmail: String = "",
     val driveAutoBackup: Boolean = true,
     val driveAutoUploadReports: Boolean = true,
+    val driveBackupStatus: String = "NOT_CONNECTED", // NOT_CONNECTED, CONNECTED, UP_TO_DATE, QUEUED, UPLOADING, OFFLINE, NEEDS_RECONNECT, ERROR
+    val driveStatusMessage: String = "",
     val lastSyncTimeMillis: Long = 0L,
     val lastBackupTimeMillis: Long = 0L,
     val themeMode: String = "SYSTEM", // LIGHT, DARK, SYSTEM
@@ -57,6 +60,9 @@ class SecurePreferences(private val context: Context) {
         val DRIVE_CONNECTED_EMAIL = stringPreferencesKey("drive_connected_email")
         val DRIVE_AUTO_BACKUP = booleanPreferencesKey("drive_auto_backup")
         val DRIVE_AUTO_UPLOAD_REPORTS = booleanPreferencesKey("drive_auto_upload_reports")
+        val DRIVE_BACKUP_STATUS = stringPreferencesKey("drive_backup_status")
+        val DRIVE_STATUS_MESSAGE = stringPreferencesKey("drive_status_message")
+        val DRIVE_UPLOADED_HASHES = stringPreferencesKey("drive_uploaded_hashes_json")
         val LAST_SYNC_TIME = longPreferencesKey("last_sync_time")
         val LAST_BACKUP_TIME = longPreferencesKey("last_backup_time")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -67,6 +73,8 @@ class SecurePreferences(private val context: Context) {
     }
 
     val stateFlow: Flow<AppPreferencesState> = context.dataStore.data.map { prefs ->
+        val connectedEmail = prefs[Keys.DRIVE_CONNECTED_EMAIL] ?: ""
+        val defaultDriveStatus = if (connectedEmail.isBlank()) "NOT_CONNECTED" else "CONNECTED"
         AppPreferencesState(
             isLoggedIn = prefs[Keys.IS_LOGGED_IN] ?: false,
             accountId = prefs[Keys.ACCOUNT_ID] ?: "",
@@ -79,9 +87,11 @@ class SecurePreferences(private val context: Context) {
             appwriteEndpoint = prefs[Keys.APPWRITE_ENDPOINT] ?: "https://cloud.appwrite.io/v1",
             appwriteProjectId = prefs[Keys.APPWRITE_PROJECT_ID] ?: "",
             appwriteDatabaseId = prefs[Keys.APPWRITE_DATABASE_ID] ?: "mg_travels_db",
-            driveConnectedEmail = prefs[Keys.DRIVE_CONNECTED_EMAIL] ?: "",
+            driveConnectedEmail = connectedEmail,
             driveAutoBackup = prefs[Keys.DRIVE_AUTO_BACKUP] ?: true,
             driveAutoUploadReports = prefs[Keys.DRIVE_AUTO_UPLOAD_REPORTS] ?: true,
+            driveBackupStatus = prefs[Keys.DRIVE_BACKUP_STATUS] ?: defaultDriveStatus,
+            driveStatusMessage = prefs[Keys.DRIVE_STATUS_MESSAGE] ?: "",
             lastSyncTimeMillis = prefs[Keys.LAST_SYNC_TIME] ?: 0L,
             lastBackupTimeMillis = prefs[Keys.LAST_BACKUP_TIME] ?: 0L,
             themeMode = prefs[Keys.THEME_MODE] ?: "SYSTEM",
@@ -150,6 +160,8 @@ class SecurePreferences(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.DRIVE_CONNECTED_EMAIL] = email
             prefs[Keys.ENCRYPTED_DRIVE_TOKEN] = enc
+            prefs[Keys.DRIVE_BACKUP_STATUS] = "CONNECTED"
+            prefs[Keys.DRIVE_STATUS_MESSAGE] = ""
         }
     }
 
@@ -162,6 +174,30 @@ class SecurePreferences(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.DRIVE_CONNECTED_EMAIL] = ""
             prefs[Keys.ENCRYPTED_DRIVE_TOKEN] = ""
+            prefs[Keys.DRIVE_BACKUP_STATUS] = "NOT_CONNECTED"
+            prefs[Keys.DRIVE_STATUS_MESSAGE] = ""
+            prefs[Keys.DRIVE_UPLOADED_HASHES] = "{}"
+        }
+    }
+
+    suspend fun setDriveStatus(status: String, message: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.DRIVE_BACKUP_STATUS] = status
+            prefs[Keys.DRIVE_STATUS_MESSAGE] = message
+        }
+    }
+
+    suspend fun getUploadedFileHash(fileName: String): String {
+        val raw = context.dataStore.data.first()[Keys.DRIVE_UPLOADED_HASHES] ?: "{}"
+        return runCatching { JSONObject(raw).optString(fileName, "") }.getOrDefault("")
+    }
+
+    suspend fun recordUploadedFileHash(fileName: String, sha256: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.DRIVE_UPLOADED_HASHES] ?: "{}"
+            val json = runCatching { JSONObject(current) }.getOrElse { JSONObject() }
+            json.put(fileName, sha256)
+            prefs[Keys.DRIVE_UPLOADED_HASHES] = json.toString()
         }
     }
 

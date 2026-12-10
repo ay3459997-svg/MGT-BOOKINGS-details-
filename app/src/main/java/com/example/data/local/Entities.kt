@@ -338,6 +338,24 @@ data class PendingSyncOpEntity(
     val lastError: String = ""
 )
 
+/**
+ * Local durable queue for Google Drive .xlsx booking backups (MG TRAVELS Backups)
+ */
+@Entity(tableName = "drive_backup_queue", indices = [Index("accountId")])
+data class DriveBackupQueueEntity(
+    @PrimaryKey val id: String, // XLSX_<accountId>_<periodKey>
+    val accountId: String,
+    val periodKey: String, // DD-MM-YYYY
+    val fileName: String,  // MG_TRAVELS_DD-MM-YYYY.xlsx
+    val localFilePath: String,
+    val sha256Checksum: String,
+    val bookingCount: Int,
+    val status: String = "QUEUED", // QUEUED, UPLOADING, FAILED_RETRY, NEEDS_RECONNECT, UPLOADED
+    val retryCount: Int = 0,
+    val lastError: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
 @JsonClass(generateAdapter = true)
 data class StopPoint(
     val name: String,
