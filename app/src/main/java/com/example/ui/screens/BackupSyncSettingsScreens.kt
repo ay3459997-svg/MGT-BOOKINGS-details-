@@ -37,13 +37,14 @@ import com.example.ui.theme.SoftEmeraldBg
 import com.example.ui.theme.StatusCancelled
 import com.example.ui.theme.StatusPending
 import com.example.ui.theme.WhatsAppGreen
+import com.example.ui.viewmodel.CloudBackupListState
 
 @Composable
 fun DualBackupScreen(
     prefs: AppPreferencesState,
     backupBusy: Boolean,
     cloudQueue: List<BackupQueueEntity>,
-    appwriteFiles: List<AppwriteStorageFile>,
+    cloudBackupListState: CloudBackupListState,
     localFiles: List<LocalBackupFileItem>,
     backupHistory: List<BackupHistoryEntity>,
     restorePreview: XlsxRestorePreview?,
@@ -286,44 +287,151 @@ fun DualBackupScreen(
 
         // Appwrite Cloud Storage Files
         item {
-            Text(bi(lang, "Appwrite Cloud Storage Excel Backups", "Appwrite क्लाउड Excel बैकअप"), style = MaterialTheme.typography.titleMedium)
-        }
-        if (appwriteFiles.isEmpty()) {
-            item {
-                EmptyStateCard(
-                    icon = Icons.Default.CloudQueue,
-                    title = bi(lang, "No Cloud Excel Files Listed", "कोई क्लाउड Excel फ़ाइल नहीं मिली"),
-                    subtitle = bi(lang, "Connect Appwrite Cloud Storage and run Backup Now to upload year/month Excel backups.", "Appwrite से कनेक्ट करें और Backup Now दबाएं।")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    bi(lang, "Appwrite Cloud Storage Excel Backups", "Appwrite क्लाउड Excel बैकअप"),
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
                 )
+                TextButton(
+                    onClick = onRefreshLists,
+                    modifier = Modifier.testTag("cloud_backups_inline_refresh_button")
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(bi(lang, "Refresh", "रीफ्रेश"))
+                }
             }
-        } else {
-            items(appwriteFiles, key = { it.id }) { file ->
-                ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        }
+        when (cloudBackupListState) {
+            CloudBackupListState.Idle, CloudBackupListState.Loading -> {
+                item(key = "cloud_loading_card") {
+                    ElevatedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
                             Column(Modifier.weight(1f)) {
-                                Text(file.name, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
-                                Text("${(file.sizeOriginal / 1024).coerceAtLeast(1)} KB • ${file.updatedAt}", style = MaterialTheme.typography.labelSmall)
+                                val activeBucket = prefs.appwriteBucketId.trim().ifBlank { AppwriteClient.DEFAULT_BUCKET_ID }
+                                Text(
+                                    bi(lang, "Loading Cloud Excel Backups…", "क्लाउड Excel बैकअप लोड हो रहे हैं…"),
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    "Bucket: $activeBucket",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                            StatusPill("UPLOADED")
                         }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    }
+                }
+            }
+
+            is CloudBackupListState.Error -> {
+                item(key = "cloud_error_card") {
+                    val activeBucket = prefs.appwriteBucketId.trim().ifBlank { AppwriteClient.DEFAULT_BUCKET_ID }
+                    Surface(
+                        color = StatusCancelled.copy(alpha = 0.09f),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("cloud_backups_error_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = StatusCancelled)
+                                Text(
+                                    bi(lang, "Appwrite Storage Listing Failed", "Appwrite स्टोरेज सूची विफल रही"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = StatusCancelled
+                                )
+                            }
+                            Text(
+                                text = cloudBackupListState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StatusCancelled
+                            )
+                            Text(
+                                text = "Endpoint: ${prefs.appwriteEndpoint} • Bucket: $activeBucket",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                             OutlinedButton(
-                                onClick = { onDownloadAppwriteToPhone(file) },
-                                modifier = Modifier.weight(1f)
+                                onClick = onRefreshLists,
+                                modifier = Modifier.testTag("cloud_backups_retry_button")
                             ) {
-                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Save to Phone")
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(bi(lang, "Retry", "पुनः प्रयास करें"))
                             }
-                            FilledTonalButton(
-                                onClick = { onPreviewRestoreAppwrite(file) },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Restore")
-                            }
+                        }
+                    }
+                }
+
+                if (cloudBackupListState.cachedFiles.isNotEmpty()) {
+                    item(key = "cloud_cached_note") {
+                        Text(
+                            "Showing ${cloudBackupListState.cachedFiles.size} previously loaded cloud file(s):",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    val groupedCached = cloudBackupListState.cachedFiles.groupBy { AppwriteClient.yearMonthFolderLabel(it) }
+                    groupedCached.forEach { (folderLabel, folderFiles) ->
+                        item(key = "cached_folder_$folderLabel") {
+                            CloudFolderHeader(folderLabel = folderLabel, fileCount = folderFiles.size)
+                        }
+                        items(folderFiles, key = { "cached_${it.id}" }) { file ->
+                            CloudExcelFileCard(
+                                file = file,
+                                onDownloadAppwriteToPhone = onDownloadAppwriteToPhone,
+                                onPreviewRestoreAppwrite = onPreviewRestoreAppwrite
+                            )
+                        }
+                    }
+                }
+            }
+
+            is CloudBackupListState.Success -> {
+                val files = cloudBackupListState.files
+                if (files.isEmpty()) {
+                    item(key = "cloud_empty_card") {
+                        val activeBucket = prefs.appwriteBucketId.trim().ifBlank { AppwriteClient.DEFAULT_BUCKET_ID }
+                        EmptyStateCard(
+                            icon = Icons.Default.CloudQueue,
+                            title = bi(lang, "No Cloud Excel Files Listed", "कोई क्लाउड Excel फ़ाइल नहीं मिली"),
+                            subtitle = bi(
+                                lang,
+                                "Bucket '$activeBucket' has no .xlsx backups visible for this account yet. Tap Backup Now or Refresh.",
+                                "बकेट '$activeBucket' में अभी कोई .xlsx फ़ाइल नहीं मिली। Backup Now या Refresh दबाएं।"
+                            )
+                        )
+                    }
+                } else {
+                    val groupedFiles = files.groupBy { AppwriteClient.yearMonthFolderLabel(it) }
+                    groupedFiles.forEach { (folderLabel, folderFiles) ->
+                        item(key = "folder_$folderLabel") {
+                            CloudFolderHeader(folderLabel = folderLabel, fileCount = folderFiles.size)
+                        }
+                        items(folderFiles, key = { "cloud_${it.id}" }) { file ->
+                            CloudExcelFileCard(
+                                file = file,
+                                onDownloadAppwriteToPhone = onDownloadAppwriteToPhone,
+                                onPreviewRestoreAppwrite = onPreviewRestoreAppwrite
+                            )
                         }
                     }
                 }
@@ -611,3 +719,111 @@ fun SettingsScreen(
         )
     }
 }
+
+@Composable
+private fun CloudFolderHeader(
+    folderLabel: String,
+    fileCount: Int
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.Folder,
+            contentDescription = null,
+            tint = RoyalCobalt,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = "$folderLabel ($fileCount)",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+            color = RoyalCobalt
+        )
+    }
+}
+
+@Composable
+private fun CloudExcelFileCard(
+    file: AppwriteStorageFile,
+    onDownloadAppwriteToPhone: (AppwriteStorageFile) -> Unit,
+    onPreviewRestoreAppwrite: (AppwriteStorageFile) -> Unit
+) {
+    val displayName = remember(file.name) { AppwriteClient.shortFileName(file) }
+    val sizeText = remember(file.sizeOriginal) { AppwriteClient.formatFileSize(file.sizeOriginal) }
+    val dateText = remember(file.updatedAt, file.createdAt) { AppwriteClient.formatUploadDateTime(file) }
+
+    ElevatedCard(
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_excel_file_${file.id}")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = displayName,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (file.name != displayName) {
+                        Text(
+                            text = file.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "Uploaded: $dateText • Size: $sizeText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                StatusPill("UPLOADED")
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onDownloadAppwriteToPhone(file) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("download_cloud_file_${file.id}")
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = "Save to Phone", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Save to Phone")
+                }
+                FilledTonalButton(
+                    onClick = { onPreviewRestoreAppwrite(file) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("restore_cloud_file_${file.id}")
+                ) {
+                    Icon(Icons.Default.Restore, contentDescription = "Restore", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Restore")
+                }
+            }
+        }
+    }
+}
+

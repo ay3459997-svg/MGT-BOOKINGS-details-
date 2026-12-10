@@ -158,13 +158,12 @@ class AppwriteClient(
                 val map = parseMap(bodyStr)
                 sessionId = map["\$id"]?.toString().orEmpty()
                 userId = map["userId"]?.toString().orEmpty()
-                sessionSecret = map["secret"]?.toString().orEmpty().ifBlank {
-                    resp.headers("Set-Cookie")
-                        .firstOrNull { it.contains("a_session_") }
-                        ?.substringAfter("=")
-                        ?.substringBefore(";")
-                        .orEmpty()
-                }
+                sessionSecret = extractSessionSecret(
+                    map = map,
+                    fallbackCookiesHeader = resp.header("X-Fallback-Cookies").orEmpty(),
+                    setCookieHeaders = resp.headers("Set-Cookie"),
+                    projectId = projectId
+                )
             }
 
             val profile = fetchCurrentAccount(endpoint, projectId, sessionSecret).getOrNull()
@@ -176,6 +175,64 @@ class AppwriteClient(
                 sessionSecret = sessionSecret
             )
         }
+    }
+
+    private fun extractSessionSecret(
+        map: Map<String, Any?>,
+        fallbackCookiesHeader: String,
+        setCookieHeaders: List<String>,
+        projectId: String
+    ): String {
+        val rawBodySecret = map["secret"]?.toString().orEmpty().trim()
+        if (rawBodySecret.isNotBlank()) return rawBodySecret
+
+        val fallbackMap = parseMap(fallbackCookiesHeader)
+        val fromFallback = (fallbackMap["a_session_$projectId"]
+            ?: fallbackMap.entries.firstOrNull { it.key.startsWith("a_session_") && !it.key.endsWith("_legacy") }?.value
+            ?: fallbackMap.entries.firstOrNull { it.key.startsWith("a_session_") }?.value)
+            ?.toString().orEmpty()
+
+        val rawCookie = fromFallback.ifBlank {
+            val preferred = setCookieHeaders.firstOrNull { it.contains("a_session_$projectId=") }
+                ?: setCookieHeaders.firstOrNull { it.contains("a_session_") && !it.contains("_legacy=") }
+                ?: setCookieHeaders.firstOrNull { it.contains("a_session_") }
+            preferred?.substringAfter("=")?.substringBefore(";")
+                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                .orEmpty()
+        }.trim()
+
+        if (rawCookie.isBlank()) return ""
+
+        // Appwrite encodes fallback/cookie sessions as base64({"id":"...","secret":"..."})
+        val decodedJson = decodeBase64Utf8(rawCookie)
+        if (!decodedJson.isNullOrBlank() && decodedJson.trimStart().startsWith("{")) {
+            val innerSecret = parseMap(decodedJson)["secret"]?.toString().orEmpty().trim()
+            if (innerSecret.isNotBlank()) return innerSecret
+        }
+        return rawCookie
+    }
+
+    private fun decodeBase64Utf8(input: String): String? {
+        val clean = input.trim().replace('-', '+').replace('_', '/').filter { !it.isWhitespace() }
+        if (clean.isEmpty()) return null
+        val table = IntArray(256) { -1 }
+        val chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        chars.forEachIndexed { idx, c -> table[c.code] = idx }
+        val out = java.io.ByteArrayOutputStream()
+        var buffer = 0
+        var bits = 0
+        for (ch in clean) {
+            if (ch == '=') break
+            val code = if (ch.code < 256) table[ch.code] else -1
+            if (code < 0) return null
+            buffer = (buffer shl 6) or code
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                out.write((buffer shr bits) and 0xFF)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     suspend fun fetchCurrentAccount(
@@ -494,6 +551,7 @@ class AppwriteClient(
     ): Result<AppwriteStorageFile> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
+            val resolvedBucket = bucketId.trim().ifBlank { DEFAULT_BUCKET_ID }
             val multipart = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("fileId", fileId)
@@ -506,8 +564,8 @@ class AppwriteClient(
                 .build()
 
             val req = Request.Builder()
-                .url("$base/storage/buckets/$bucketId/files")
-                .addHeader("X-Appwrite-Project", projectId)
+                .url("$base/storage/buckets/$resolvedBucket/files")
+                .addHeader("X-Appwrite-Project", projectId.trim())
                 .addHeader("X-Appwrite-Session", sessionSecret)
                 .post(multipart)
                 .build()
@@ -520,10 +578,12 @@ class AppwriteClient(
                         extractErrorMessage(bodyStr, "Appwrite storage upload failed (${resp.code})")
                     )
                 }
-                parseStorageFile(parseMap(bodyStr), bucketId)
+                parseStorageFile(parseMap(bodyStr), resolvedBucket)
             }
         }
     }
+
+    private enum class StorageQueryMode { JSON_CURSOR, LEGACY_OFFSET, PLAIN }
 
     suspend fun listStorageFiles(
         endpoint: String,
@@ -533,39 +593,103 @@ class AppwriteClient(
     ): Result<List<AppwriteStorageFile>> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
-            val files = mutableListOf<AppwriteStorageFile>()
-            var offset = 0
+            val resolvedProject = projectId.trim()
+            val resolvedBucket = bucketId.trim().ifBlank { DEFAULT_BUCKET_ID }
+            val collected = linkedMapOf<String, AppwriteStorageFile>()
             val pageSize = 100
+            var queryMode = StorageQueryMode.JSON_CURSOR
+            var cursorId: String? = null
+            var offset = 0
 
             while (true) {
-                val limitQ = URLEncoder.encode("""{"method":"limit","values":[$pageSize]}""", "UTF-8")
-                val offsetQ = URLEncoder.encode("""{"method":"offset","values":[$offset]}""", "UTF-8")
+                val url = buildListFilesUrl(base, resolvedBucket, queryMode, pageSize, offset, cursorId)
                 val req = Request.Builder()
-                    .url("$base/storage/buckets/$bucketId/files?queries[]=$limitQ&queries[]=$offsetQ")
-                    .addHeader("X-Appwrite-Project", projectId)
+                    .url(url)
+                    .addHeader("X-Appwrite-Project", resolvedProject)
                     .addHeader("X-Appwrite-Session", sessionSecret)
                     .get()
                     .build()
 
-                var batchSize = 0
+                var pageItems: List<AppwriteStorageFile> = emptyList()
+                var shouldRetryFallback = false
+
                 http.newCall(req).execute().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        throw AppwriteHttpException(
-                            resp.code,
-                            extractErrorMessage(bodyStr, "Failed to list Appwrite Storage backups (${resp.code})")
-                        )
+                        // Some Appwrite versions reject JSON queries[] with HTTP 400; fall back cleanly before failing
+                        if (resp.code == 400 && offset == 0 && cursorId == null && queryMode != StorageQueryMode.PLAIN) {
+                            shouldRetryFallback = true
+                            queryMode = when (queryMode) {
+                                StorageQueryMode.JSON_CURSOR -> StorageQueryMode.LEGACY_OFFSET
+                                StorageQueryMode.LEGACY_OFFSET -> StorageQueryMode.PLAIN
+                                StorageQueryMode.PLAIN -> StorageQueryMode.PLAIN
+                            }
+                        } else {
+                            throw AppwriteHttpException(
+                                resp.code,
+                                extractErrorMessage(bodyStr, "Failed to list Appwrite Storage backups (HTTP ${resp.code})")
+                            )
+                        }
+                    } else {
+                        val root = parseMap(bodyStr)
+                        @Suppress("UNCHECKED_CAST")
+                        val list = root["files"] as? List<Map<String, Any?>> ?: emptyList()
+                        pageItems = list.map { f -> parseStorageFile(f, resolvedBucket) }
                     }
-                    val root = parseMap(bodyStr)
-                    @Suppress("UNCHECKED_CAST")
-                    val list = root["files"] as? List<Map<String, Any?>> ?: emptyList()
-                    batchSize = list.size
-                    list.forEach { f -> files += parseStorageFile(f, bucketId) }
                 }
-                if (batchSize < pageSize) break
-                offset += pageSize
+
+                if (shouldRetryFallback) continue
+
+                if (pageItems.isEmpty()) break
+
+                var newlyAdded = 0
+                for (item in pageItems) {
+                    val key = item.id.ifBlank { "${item.name}_${item.createdAt}" }
+                    if (!collected.containsKey(key)) newlyAdded++
+                    collected[key] = item
+                }
+
+                if (queryMode == StorageQueryMode.PLAIN || pageItems.size < pageSize || newlyAdded == 0) {
+                    break
+                }
+                cursorId = pageItems.lastOrNull()?.id?.takeIf { it.isNotBlank() }
+                offset += pageItems.size
+                if (queryMode == StorageQueryMode.JSON_CURSOR && cursorId == null) break
             }
-            files.sortedByDescending { it.updatedAt.ifBlank { it.createdAt } }
+
+            collected.values.sortedByDescending { it.updatedAt.ifBlank { it.createdAt } }
+        }
+    }
+
+    private fun buildListFilesUrl(
+        base: String,
+        bucketId: String,
+        mode: StorageQueryMode,
+        pageSize: Int,
+        offset: Int,
+        cursorId: String?
+    ): String {
+        val basePath = "$base/storage/buckets/$bucketId/files"
+        return when (mode) {
+            StorageQueryMode.JSON_CURSOR -> {
+                val limitQ = URLEncoder.encode("""{"method":"limit","values":[$pageSize]}""", "UTF-8")
+                if (cursorId.isNullOrBlank()) {
+                    "$basePath?queries[]=$limitQ"
+                } else {
+                    val cursorQ = URLEncoder.encode("""{"method":"cursorAfter","values":["$cursorId"]}""", "UTF-8")
+                    "$basePath?queries[]=$limitQ&queries[]=$cursorQ"
+                }
+            }
+            StorageQueryMode.LEGACY_OFFSET -> {
+                val limitQ = URLEncoder.encode("limit($pageSize)", "UTF-8")
+                if (offset <= 0) {
+                    "$basePath?queries[]=$limitQ"
+                } else {
+                    val offsetQ = URLEncoder.encode("offset($offset)", "UTF-8")
+                    "$basePath?queries[]=$limitQ&queries[]=$offsetQ"
+                }
+            }
+            StorageQueryMode.PLAIN -> basePath
         }
     }
 
@@ -578,9 +702,10 @@ class AppwriteClient(
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
             val base = cleanEndpoint(endpoint)
+            val resolvedBucket = bucketId.trim().ifBlank { DEFAULT_BUCKET_ID }
             val req = Request.Builder()
-                .url("$base/storage/buckets/$bucketId/files/$fileId/download")
-                .addHeader("X-Appwrite-Project", projectId)
+                .url("$base/storage/buckets/$resolvedBucket/files/$fileId/download")
+                .addHeader("X-Appwrite-Project", projectId.trim())
                 .addHeader("X-Appwrite-Session", sessionSecret)
                 .get()
                 .build()
@@ -619,6 +744,7 @@ class AppwriteClient(
         const val XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         const val PDF_MIME = "application/pdf"
         const val APPWRITE_EXCEL_ROOT = "MG-TRAVELS-EXCEL"
+        const val DEFAULT_BUCKET_ID = "mg_travels_excel_backups"
 
         private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
         private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
@@ -632,5 +758,71 @@ class AppwriteClient(
 
         fun isAuthFailure(err: Throwable?): Boolean =
             err is AppwriteHttpException && (err.statusCode == 401 || err.statusCode == 403)
+
+        fun isExcelBackupFile(file: AppwriteStorageFile): Boolean =
+            file.name.endsWith(".xlsx", ignoreCase = true) ||
+                file.mimeType.equals(XLSX_MIME, ignoreCase = true) ||
+                file.mimeType.contains("spreadsheetml", ignoreCase = true)
+
+        fun shortFileName(file: AppwriteStorageFile): String =
+            file.name.substringAfterLast('/').ifBlank { file.name }
+
+        fun yearMonthFolderLabel(file: AppwriteStorageFile): String {
+            val segments = file.name.split('/').filter { it.isNotBlank() }
+            if (segments.size >= 3) {
+                val rootIdx = segments.indexOfFirst { it.equals(APPWRITE_EXCEL_ROOT, ignoreCase = true) }
+                if (rootIdx >= 0 && rootIdx + 2 < segments.size) {
+                    return "${segments[rootIdx + 1]} / ${segments[rootIdx + 2]}"
+                }
+                if (segments.size >= 3 && segments[0].length == 4 && segments[0].all { it.isDigit() }) {
+                    return "${segments[0]} / ${segments[1]}"
+                }
+            }
+            val short = shortFileName(file)
+            val datePrefix = short.removeSuffix(".xlsx").take(10)
+            if (com.example.core.DateTimeUtils.isValidDate(datePrefix)) {
+                val (yr, mo) = com.example.core.DateTimeUtils.yearAndMonthFolderParts(datePrefix)
+                return "$yr / $mo"
+            }
+            val iso = file.updatedAt.ifBlank { file.createdAt }
+            val isoDateMatch = Regex("""^(\d{4})-(\d{2})-(\d{2})""").find(iso)
+            if (isoDateMatch != null) {
+                val (yr, moNum, dy) = isoDateMatch.destructured
+                val (yrName, moName) = com.example.core.DateTimeUtils.yearAndMonthFolderParts("$dy-$moNum-$yr")
+                return "$yrName / $moName"
+            }
+            return "Cloud Excel Backups"
+        }
+
+        fun formatFileSize(bytes: Long): String {
+            if (bytes <= 0L) return "0 KB"
+            if (bytes < 1024L) return "$bytes B"
+            val kb = bytes / 1024.0
+            if (kb < 1024.0) return String.format(java.util.Locale.ENGLISH, "%.1f KB", kb)
+            val mb = kb / 1024.0
+            return String.format(java.util.Locale.ENGLISH, "%.2f MB", mb)
+        }
+
+        fun formatUploadDateTime(file: AppwriteStorageFile): String {
+            val raw = file.updatedAt.ifBlank { file.createdAt }.trim()
+            if (raw.isBlank()) return "Unknown date"
+            val patterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'"
+            )
+            for (p in patterns) {
+                val parsed = runCatching {
+                    java.text.SimpleDateFormat(p, java.util.Locale.ENGLISH).apply {
+                        if (p.endsWith("'Z'")) timeZone = java.util.TimeZone.getTimeZone("UTC")
+                    }.parse(raw)
+                }.getOrNull()
+                if (parsed != null) {
+                    return com.example.core.DateTimeUtils.formatDateTime12(parsed.time)
+                }
+            }
+            return raw
+        }
     }
 }

@@ -23,6 +23,16 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.io.File
 
+sealed interface CloudBackupListState {
+    data object Idle : CloudBackupListState
+    data object Loading : CloudBackupListState
+    data class Success(val files: List<AppwriteStorageFile>) : CloudBackupListState
+    data class Error(
+        val message: String,
+        val cachedFiles: List<AppwriteStorageFile> = emptyList()
+    ) : CloudBackupListState
+}
+
 sealed class UiEvent {
     data class ShowMessage(val message: String, val isError: Boolean = false) : UiEvent()
     data class Navigate(val route: String) : UiEvent()
@@ -112,6 +122,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _appwriteStorageBackups = MutableStateFlow<List<AppwriteStorageFile>>(emptyList())
     val appwriteStorageBackups: StateFlow<List<AppwriteStorageFile>> = _appwriteStorageBackups.asStateFlow()
+
+    private val _cloudBackupListState = MutableStateFlow<CloudBackupListState>(CloudBackupListState.Idle)
+    val cloudBackupListState: StateFlow<CloudBackupListState> = _cloudBackupListState.asStateFlow()
 
     private val _localPhoneBackups = MutableStateFlow<List<LocalBackupFileItem>>(emptyList())
     val localPhoneBackups: StateFlow<List<LocalBackupFileItem>> = _localPhoneBackups.asStateFlow()
@@ -207,6 +220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.logoutCurrentDevice()
             _appwriteStorageBackups.value = emptyList()
+            _cloudBackupListState.value = CloudBackupListState.Idle
             _uiEvents.emit(UiEvent.ShowMessage("Logged out on this device"))
         }
     }
@@ -503,12 +517,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshAllBackupLists() {
+    fun refreshAllBackupLists(showFeedbackOnError: Boolean = false) {
         viewModelScope.launch {
             _localPhoneBackups.value = repo.listLocalPhoneBackups()
-            repo.listAppwriteStorageBackups().onSuccess { files ->
-                _appwriteStorageBackups.value = files
-            }
+            val previousFiles = _appwriteStorageBackups.value
+            _cloudBackupListState.value = CloudBackupListState.Loading
+            repo.listAppwriteStorageBackups().fold(
+                onSuccess = { files ->
+                    _appwriteStorageBackups.value = files
+                    _cloudBackupListState.value = CloudBackupListState.Success(files)
+                },
+                onFailure = { err ->
+                    val msg = err.message?.takeIf { it.isNotBlank() }
+                        ?: "Failed to list Appwrite Storage Excel backups."
+                    _cloudBackupListState.value = CloudBackupListState.Error(
+                        message = msg,
+                        cachedFiles = previousFiles
+                    )
+                    if (showFeedbackOnError) {
+                        _uiEvents.emit(UiEvent.ShowMessage("Appwrite listing failed: $msg", isError = true))
+                    }
+                }
+            )
         }
     }
 

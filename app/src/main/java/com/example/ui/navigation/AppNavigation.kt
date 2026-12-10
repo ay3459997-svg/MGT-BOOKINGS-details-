@@ -90,7 +90,7 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
     val conflicts by viewModel.conflicts.collectAsStateWithLifecycle()
     val backupBusy by viewModel.backupBusy.collectAsStateWithLifecycle()
     val cloudBackupQueue by viewModel.cloudBackupQueue.collectAsStateWithLifecycle()
-    val appwriteStorageBackups by viewModel.appwriteStorageBackups.collectAsStateWithLifecycle()
+    val cloudBackupListState by viewModel.cloudBackupListState.collectAsStateWithLifecycle()
     val localPhoneBackups by viewModel.localPhoneBackups.collectAsStateWithLifecycle()
     val xlsxRestorePreview by viewModel.xlsxRestorePreview.collectAsStateWithLifecycle()
     val authBusy by viewModel.authBusy.collectAsStateWithLifecycle()
@@ -358,7 +358,7 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
                                 prefs = prefs,
                                 backupBusy = backupBusy,
                                 cloudQueue = cloudBackupQueue,
-                                appwriteFiles = appwriteStorageBackups,
+                                cloudBackupListState = cloudBackupListState,
                                 localFiles = localPhoneBackups,
                                 backupHistory = backupHistory,
                                 restorePreview = xlsxRestorePreview,
@@ -367,7 +367,7 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
                                 onSelectSafFolder = viewModel::setSafBackupTreeUri,
                                 onBackupNow = viewModel::backupNowDual,
                                 onRetryCloud = viewModel::retryCloudBackupsNow,
-                                onRefreshLists = viewModel::refreshAllBackupLists,
+                                onRefreshLists = { viewModel.refreshAllBackupLists(showFeedbackOnError = true) },
                                 onDownloadAppwriteToPhone = viewModel::downloadAppwriteFileToPhone,
                                 onPreviewRestoreAppwrite = viewModel::previewRestoreFromAppwrite,
                                 onPreviewRestoreLocal = viewModel::previewRestoreFromLocal,

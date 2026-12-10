@@ -839,7 +839,7 @@ class MgTravelsRepository(
             val uploadRes = appwrite.uploadStorageFile(
                 endpoint = state.appwriteEndpoint,
                 projectId = state.appwriteProjectId,
-                bucketId = state.appwriteBucketId,
+                bucketId = state.appwriteBucketId.ifBlank { AppwriteClient.DEFAULT_BUCKET_ID },
                 fileName = remotePath,
                 bytes = bytes,
                 accountId = accountId,
@@ -892,7 +892,7 @@ class MgTravelsRepository(
             val res = appwrite.uploadStorageFile(
                 endpoint = state.appwriteEndpoint,
                 projectId = state.appwriteProjectId,
-                bucketId = state.appwriteBucketId,
+                bucketId = state.appwriteBucketId.ifBlank { AppwriteClient.DEFAULT_BUCKET_ID },
                 fileName = "MG-TRAVELS-RECEIPTS/${pdfFile.name}",
                 bytes = pdfFile.readBytes(),
                 accountId = booking.accountId,
@@ -979,16 +979,31 @@ class MgTravelsRepository(
 
     suspend fun listAppwriteStorageBackups(): Result<List<AppwriteStorageFile>> {
         val state = prefs.stateFlow.first()
-        val token = prefs.getDecryptedSessionToken()
-        if (state.appwriteProjectId.isBlank() || token.isBlank()) {
-            return Result.failure(IllegalStateException("Sign in to Appwrite Cloud to view remote Excel backups."))
+        if (state.appwriteProjectId.isBlank()) {
+            return Result.failure(
+                IllegalStateException("Appwrite Project ID is not configured. Configure Appwrite Server in Settings to list cloud backups.")
+            )
         }
+        val token = prefs.getDecryptedSessionToken()
+        if (state.authMode != "APPWRITE" || token.isBlank() || token.startsWith("SES-")) {
+            return Result.failure(
+                IllegalStateException("Appwrite Cloud login session required. Sign in with your Appwrite account to list cloud Excel backups.")
+            )
+        }
+        if (!isNetworkAvailable()) {
+            return Result.failure(
+                IllegalStateException("Internet connection unavailable. Reconnect and tap Refresh to load Appwrite Cloud backups.")
+            )
+        }
+        val bucketId = state.appwriteBucketId.trim().ifBlank { AppwriteClient.DEFAULT_BUCKET_ID }
         return appwrite.listStorageFiles(
             endpoint = state.appwriteEndpoint,
             projectId = state.appwriteProjectId,
-            bucketId = state.appwriteBucketId,
+            bucketId = bucketId,
             sessionSecret = token
-        )
+        ).map { allFiles ->
+            allFiles.filter { AppwriteClient.isExcelBackupFile(it) }
+        }
     }
 
     suspend fun previewRestoreFromAppwriteFile(remoteFile: AppwriteStorageFile): Result<XlsxRestorePreview> {
@@ -1000,7 +1015,7 @@ class MgTravelsRepository(
         return appwrite.downloadStorageFile(
             endpoint = state.appwriteEndpoint,
             projectId = state.appwriteProjectId,
-            bucketId = state.appwriteBucketId,
+            bucketId = state.appwriteBucketId.ifBlank { AppwriteClient.DEFAULT_BUCKET_ID },
             fileId = remoteFile.id,
             sessionSecret = token
         ).mapCatching { bytes ->
@@ -1052,7 +1067,7 @@ class MgTravelsRepository(
         return appwrite.downloadStorageFile(
             endpoint = state.appwriteEndpoint,
             projectId = state.appwriteProjectId,
-            bucketId = state.appwriteBucketId,
+            bucketId = state.appwriteBucketId.ifBlank { AppwriteClient.DEFAULT_BUCKET_ID },
             fileId = remoteFile.id,
             sessionSecret = token
         ).mapCatching { bytes ->

@@ -452,4 +452,131 @@ class MgTravelsFinalTest {
         )
         assertTrue(customEmpty.isEmpty())
     }
+
+    @Test
+    fun appwriteStorageListFilesSupportsPaginationCursorFallbackAndMetadata() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/v1").toString()
+            val client = AppwriteClient()
+
+            // Page 1: 100 items to trigger cursorAfter pagination
+            val page1Items = (1..100).joinToString(",") { idx ->
+                val day = ((idx - 1) % 28) + 1
+                val dd = day.toString().padStart(2, '0')
+                """{"${'$'}id":"F-$idx","bucketId":"mg_travels_excel_backups","name":"MG-TRAVELS-EXCEL/2026/December/$dd-12-2026.xlsx","mimeType":"${AppwriteClient.XLSX_MIME}","sizeOriginal":${1024 + idx},"${'$'}createdAt":"2026-12-10T08:00:00Z","${'$'}updatedAt":"2026-12-10T08:00:00Z"}"""
+            }
+            val page2Items = """{"${'$'}id":"F-101","bucketId":"mg_travels_excel_backups","name":"MG-TRAVELS-EXCEL/2026/November/30-11-2026.xlsx","mimeType":"${AppwriteClient.XLSX_MIME}","sizeOriginal":4096,"${'$'}createdAt":"2026-11-30T14:30:00Z","${'$'}updatedAt":"2026-11-30T14:30:00Z"},{"${'$'}id":"F-PDF","bucketId":"mg_travels_excel_backups","name":"MG-TRAVELS-RECEIPTS/BK-1001.pdf","mimeType":"application/pdf","sizeOriginal":2048,"${'$'}createdAt":"2026-12-10T09:00:00Z","${'$'}updatedAt":"2026-12-10T09:00:00Z"}"""
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"total":102,"files":[$page1Items]}"""))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"total":102,"files":[$page2Items]}"""))
+
+            val listRes = client.listStorageFiles(
+                endpoint = baseUrl,
+                projectId = "PROJ-1",
+                bucketId = "mg_travels_excel_backups",
+                sessionSecret = "tok-abc"
+            )
+            assertTrue(listRes.isSuccess)
+            val allFiles = listRes.getOrThrow()
+            assertEquals(102, allFiles.size)
+            val excelOnly = allFiles.filter { AppwriteClient.isExcelBackupFile(it) }
+            assertEquals(101, excelOnly.size)
+            assertFalse(excelOnly.any { it.id == "F-PDF" })
+
+            val req1 = server.takeRequest()
+            val req2 = server.takeRequest()
+            assertTrue(req1.path!!.startsWith("/v1/storage/buckets/mg_travels_excel_backups/files"))
+            assertTrue(req2.path!!.contains("cursorAfter"))
+            assertTrue(req2.path!!.contains("F-100"))
+
+            // Metadata helpers
+            val novFile = excelOnly.first { it.id == "F-101" }
+            assertEquals("30-11-2026.xlsx", AppwriteClient.shortFileName(novFile))
+            assertEquals("2026 / November", AppwriteClient.yearMonthFolderLabel(novFile))
+            assertEquals("4.0 KB", AppwriteClient.formatFileSize(novFile.sizeOriginal))
+            assertTrue(AppwriteClient.formatUploadDateTime(novFile).contains("2026"))
+
+            // HTTP 400 query syntax fallback: JSON_CURSOR(400) -> LEGACY_OFFSET(400) -> PLAIN(200)
+            server.enqueue(MockResponse().setResponseCode(400).setBody("""{"message":"Invalid query"}"""))
+            server.enqueue(MockResponse().setResponseCode(400).setBody("""{"message":"Invalid query syntax"}"""))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"total":1,"files":[{"${'$'}id":"F-PLAIN","bucketId":"mg_travels_excel_backups","name":"10-12-2026.xlsx","mimeType":"${AppwriteClient.XLSX_MIME}","sizeOriginal":2048,"${'$'}createdAt":"2026-12-10T10:00:00Z","${'$'}updatedAt":"2026-12-10T10:00:00Z"}]}"""))
+            val fallbackRes = client.listStorageFiles(baseUrl, "PROJ-1", "mg_travels_excel_backups", "tok-abc")
+            assertTrue(fallbackRes.isSuccess)
+            assertEquals("F-PLAIN", fallbackRes.getOrThrow().single().id)
+            assertEquals("2026 / December", AppwriteClient.yearMonthFolderLabel(fallbackRes.getOrThrow().single()))
+            server.takeRequest()
+            server.takeRequest()
+            val plainReq = server.takeRequest()
+            assertEquals("/v1/storage/buckets/mg_travels_excel_backups/files", plainReq.path)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun appwriteStorageListFilesPropagatesApiErrorInsteadOfEmptyList() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/v1").toString()
+            val client = AppwriteClient()
+
+            server.enqueue(
+                MockResponse().setResponseCode(401).setBody(
+                    """{"message":"User (role: guests) missing scope (files.read)","code":401,"type":"user_unauthorized"}"""
+                )
+            )
+            val err401 = client.listStorageFiles(baseUrl, "PROJ-1", "mg_travels_excel_backups", "bad-tok")
+            assertTrue(err401.isFailure)
+            assertTrue(err401.exceptionOrNull()!!.message!!.contains("missing scope (files.read)"))
+
+            server.enqueue(
+                MockResponse().setResponseCode(404).setBody(
+                    """{"message":"Storage bucket with the requested ID could not be found.","code":404}"""
+                )
+            )
+            val err404 = client.listStorageFiles(baseUrl, "PROJ-1", "mg_travels_excel_backups", "tok-ok")
+            assertTrue(err404.isFailure)
+            assertTrue(err404.exceptionOrNull()!!.message!!.contains("Storage bucket with the requested ID could not be found"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun appwriteLoginExtractsSessionSecretFromSetCookieBase64() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/v1").toString()
+            val client = AppwriteClient()
+            // Base64 of {"id":"SES-C1","secret":"cookie-sec-999"}
+            val encodedCookie = "eyJpZCI6IlNFUy1DMSIsInNlY3JldCI6ImNvb2tpZS1zZWMtOTk5In0="
+
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(201)
+                    .addHeader("Set-Cookie", "a_session_PROJ1=$encodedCookie; Path=/; HttpOnly")
+                    .setBody("""{"${'$'}id":"SES-C1","userId":"USER-COOKIE"}""")
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"${'$'}id":"USER-COOKIE","email":"mg@travels.in","name":"MG Admin"}""")
+            )
+
+            val res = client.loginWithEmail(baseUrl, "PROJ1", "mg@travels.in", "pass1234")
+            assertTrue(res.isSuccess)
+            val auth = res.getOrThrow()
+            assertEquals("cookie-sec-999", auth.sessionSecret)
+            server.takeRequest()
+            val acctReq = server.takeRequest()
+            assertEquals("cookie-sec-999", acctReq.getHeader("X-Appwrite-Session"))
+        } finally {
+            server.shutdown()
+        }
+    }
 }
+
