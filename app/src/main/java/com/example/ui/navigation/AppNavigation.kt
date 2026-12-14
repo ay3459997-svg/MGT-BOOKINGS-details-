@@ -118,7 +118,11 @@ fun MgTravelsRoot(viewModel: MainViewModel) {
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    context.startActivity(Intent.createChooser(sendIntent, evt.title))
+                    runCatching {
+                        context.startActivity(Intent.createChooser(sendIntent, evt.title))
+                    }.onFailure {
+                        snackbarHostState.showSnackbar("Saved file at ${evt.file.absolutePath}")
+                    }
                 }
             }
         }
