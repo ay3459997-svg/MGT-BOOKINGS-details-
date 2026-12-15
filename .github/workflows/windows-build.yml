@@ -1,0 +1,117 @@
+name: Build Windows EXE Installer
+
+on:
+  push:
+    branches:
+      - 'windows-desktop'
+      - 'windows/**'
+      - 'desktop/**'
+      - 'feat/**'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'sharedCore/**'
+      - 'desktopApp/**'
+      - 'gradle/libs.versions.toml'
+      - 'settings.gradle.kts'
+      - 'build.gradle.kts'
+      - '.github/workflows/windows-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-exe:
+    name: Build Windows 10/11 EXE Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify Java & WiX Toolset v3 (for jpackage EXE installer)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          java -version
+          $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
+          if (-not $candle -and $env:WIX) {
+            $envWixBin = Join-Path $env:WIX "bin"
+            if (Test-Path (Join-Path $envWixBin "candle.exe")) {
+              "$envWixBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$envWixBin;$env:PATH"
+              $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not $candle) {
+            $wixBin = Get-ChildItem -Path "C:\Program Files (x86)\WiX Toolset*\bin", "C:\Program Files\WiX Toolset*\bin" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($wixBin) {
+              "$($wixBin.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              Write-Host "Installing WiX Toolset v3.14.1 via Chocolatey..."
+              choco install wixtoolset --version=3.14.1 -y --no-progress
+              $installedWix = Get-ChildItem -Path "C:\Program Files (x86)\WiX Toolset*\bin", "C:\Program Files\WiX Toolset*\bin" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($installedWix) {
+                "$($installedWix.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+            }
+          }
+
+      - name: Confirm WiX binaries are available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-Command candle.exe | Select-Object -ExpandProperty Source
+          Get-Command light.exe | Select-Object -ExpandProperty Source
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Run sharedCore & desktopApp unit tests
+        run: gradle :sharedCore:test :desktopApp:test --stacktrace --no-daemon
+
+      - name: Build Windows desktop application & package EXE installer
+        run: gradle :desktopApp:packageExe --stacktrace --no-daemon --no-configuration-cache
+
+      - name: Verify generated Windows EXE installer
+        id: verify_exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exeDir = "desktopApp/build/compose/binaries/main/exe"
+          if (-not (Test-Path $exeDir)) {
+            throw "Expected EXE output directory not found: $exeDir"
+          }
+          $exe = Get-ChildItem -Path $exeDir -Filter "*.exe" -File | Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $exe -or $exe.Length -le 0) {
+            throw "No non-empty .exe installer was generated under $exeDir"
+          }
+          Write-Host "Generated installer: $($exe.FullName) ($($exe.Length) bytes)"
+          "exe_path=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "exe_name=$($exe.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          @"
+          ### MG TRAVELS Windows Installer Build
+          - **Installer File:** ``$($exe.Name)``
+          - **Size:** $([math]::Round($exe.Length / 1MB, 2)) MB
+          - **Architecture:** Windows 10 / 11 (x64)
+          - **Bundled Runtime:** Self-contained JVM 17 + Compose Desktop Skiko (no separate Java install required)
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload Windows EXE installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mg-travels-windows-exe-installer
+          path: desktopApp/build/compose/binaries/main/exe/*.exe
+          if-no-files-found: error
+          retention-days: 30
