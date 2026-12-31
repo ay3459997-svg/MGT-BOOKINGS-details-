@@ -3,8 +3,9 @@ name: Build Windows EXE Installer
 on:
   push:
     branches:
-      - 'windows-desktop'
+      - 'windows*'
       - 'windows/**'
+      - 'desktop*'
       - 'desktop/**'
       - 'feat/**'
   pull_request:
